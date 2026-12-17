@@ -27,6 +27,7 @@ jobs:
         uses: home-assistant/builder/actions/build-image@2026.09.0
         with:
           arch: ${{ matrix.arch }}
+          base-image: "ghcr.io/home-assistant/${{ matrix.arch }}-base:3.20"
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           context: "./wyoming_voice_cache"
           image: "ghcr.io/jonoporter/${{ matrix.arch }}-wyoming-voice-cache"
