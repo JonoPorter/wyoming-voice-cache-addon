@@ -1,11 +1,7 @@
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::RwLock;
 
 fn default_triangle_base_freq() -> f64 {
@@ -95,11 +91,9 @@ impl Clip {
     #[allow(dead_code)]
     pub fn duration_ms(&self) -> u64 {
         let bytes_per_sec = self.rate as u64 * self.width as u64 * self.channels as u64;
-        if bytes_per_sec == 0 {
-            0
-        } else {
-            (self.pcm.len() as u64 * 1000) / bytes_per_sec
-        }
+        (self.pcm.len() as u64 * 1000)
+            .checked_div(bytes_per_sec)
+            .unwrap_or(0)
     }
 }
 
@@ -145,7 +139,10 @@ impl AppState {
             }
             None
         } else {
-            clips.get(id).filter(|c| c.expires > Instant::now()).cloned()
+            clips
+                .get(id)
+                .filter(|c| c.expires > Instant::now())
+                .cloned()
         }
     }
 
@@ -173,7 +170,7 @@ impl AppState {
             .filter(|c| c.expires > now)
             .cloned()
             .collect();
-        active.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        active.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         let items: Vec<Value> = active
             .into_iter()
             .map(|c| {
@@ -322,11 +319,28 @@ mod tests {
     async fn get_latest_announce_ignores_newer_non_announce() {
         let st = test_state();
         let now = Instant::now();
-        insert_clip(&st, "ann", true, now - std::time::Duration::from_secs(10), now + std::time::Duration::from_secs(300)).await;
-        insert_clip(&st, "cmd", false, now - std::time::Duration::from_secs(1), now + std::time::Duration::from_secs(300)).await;
+        insert_clip(
+            &st,
+            "ann",
+            true,
+            now - std::time::Duration::from_secs(10),
+            now + std::time::Duration::from_secs(300),
+        )
+        .await;
+        insert_clip(
+            &st,
+            "cmd",
+            false,
+            now - std::time::Duration::from_secs(1),
+            now + std::time::Duration::from_secs(300),
+        )
+        .await;
         *st.latest_announce_id.write().await = Some("ann".to_string());
         *st.latest_id.write().await = Some("cmd".to_string());
-        let clip = st.get_latest_announce().await.expect("announcement should be found");
+        let clip = st
+            .get_latest_announce()
+            .await
+            .expect("announcement should be found");
         assert_eq!(clip.id, "ann");
     }
 
@@ -334,7 +348,14 @@ mod tests {
     async fn get_latest_announce_ignores_expired_announcement() {
         let st = test_state();
         let now = Instant::now();
-        insert_clip(&st, "old", true, now - std::time::Duration::from_secs(400), now - std::time::Duration::from_secs(1)).await;
+        insert_clip(
+            &st,
+            "old",
+            true,
+            now - std::time::Duration::from_secs(400),
+            now - std::time::Duration::from_secs(1),
+        )
+        .await;
         *st.latest_announce_id.write().await = Some("old".to_string());
         assert!(st.get_latest_announce().await.is_none());
     }
@@ -343,11 +364,28 @@ mod tests {
     async fn get_clip_latest_prefers_latest_announcement() {
         let st = test_state();
         let now = Instant::now();
-        insert_clip(&st, "ann", true, now - std::time::Duration::from_secs(10), now + std::time::Duration::from_secs(300)).await;
-        insert_clip(&st, "cmd", false, now - std::time::Duration::from_secs(1), now + std::time::Duration::from_secs(300)).await;
+        insert_clip(
+            &st,
+            "ann",
+            true,
+            now - std::time::Duration::from_secs(10),
+            now + std::time::Duration::from_secs(300),
+        )
+        .await;
+        insert_clip(
+            &st,
+            "cmd",
+            false,
+            now - std::time::Duration::from_secs(1),
+            now + std::time::Duration::from_secs(300),
+        )
+        .await;
         *st.latest_announce_id.write().await = Some("ann".to_string());
         *st.latest_id.write().await = Some("cmd".to_string());
-        let clip = st.get_clip("latest").await.expect("latest clip should be found");
+        let clip = st
+            .get_clip("latest")
+            .await
+            .expect("latest clip should be found");
         assert_eq!(clip.id, "ann");
     }
 
@@ -355,9 +393,30 @@ mod tests {
     async fn list_active_clips_json_newest_first_skips_expired_with_urls() {
         let st = test_state();
         let now = Instant::now();
-        insert_clip(&st, "older", false, now - std::time::Duration::from_secs(30), now + std::time::Duration::from_secs(300)).await;
-        insert_clip(&st, "newer", true, now - std::time::Duration::from_secs(5), now + std::time::Duration::from_secs(300)).await;
-        insert_clip(&st, "gone", false, now - std::time::Duration::from_secs(400), now - std::time::Duration::from_secs(1)).await;
+        insert_clip(
+            &st,
+            "older",
+            false,
+            now - std::time::Duration::from_secs(30),
+            now + std::time::Duration::from_secs(300),
+        )
+        .await;
+        insert_clip(
+            &st,
+            "newer",
+            true,
+            now - std::time::Duration::from_secs(5),
+            now + std::time::Duration::from_secs(300),
+        )
+        .await;
+        insert_clip(
+            &st,
+            "gone",
+            false,
+            now - std::time::Duration::from_secs(400),
+            now - std::time::Duration::from_secs(1),
+        )
+        .await;
 
         let value = st.list_active_clips_json().await;
         let clips = value["clips"].as_array().expect("clips array");
