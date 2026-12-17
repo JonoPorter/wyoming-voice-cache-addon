@@ -151,6 +151,66 @@ async fn store_clip(
     cid
 }
 
+async fn handle_transcript(
+    st: &Arc<AppState>,
+    text: &str,
+    pcm: &[u8],
+    format: (u32, u16, u16),
+) -> bool {
+    let is_announce = st.announce_re.is_match(text);
+    let is_repeat = st.repeat_re.is_match(text);
+    let mut blank = false;
+    if !text.trim().is_empty() && !pcm.is_empty() {
+        let (rate, width, channels) = format;
+        let has_food = st.food_re.is_match(text);
+        let stored_pcm = if is_announce {
+            let offset = audio::detect_smart_offset(pcm, rate, width, channels, &st.cfg);
+            pcm[offset..].to_vec()
+        } else {
+            pcm.to_vec()
+        };
+        if !stored_pcm.is_empty() {
+            let cid = store_clip(st, text, stored_pcm, format, is_announce, has_food).await;
+            if is_announce {
+                let st_bg = st.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let (all_sats, _) = get_satellites(&st_bg).await;
+                    let has_dinner_bell = !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
+                    if has_food && has_dinner_bell {
+                        play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    let with_fx = has_food && !has_dinner_bell;
+                    let url = st_bg.build_clip_url(&cid, with_fx);
+                    play_announce(&st_bg, &all_sats, &url).await;
+                });
+                blank = true;
+            }
+        }
+    }
+    if is_repeat {
+        if let Some(clip) = st.get_latest_announce().await {
+            let cid = clip.id.clone();
+            let with_fx = clip.has_food && st.cfg.dinner_bell_media_id.trim().is_empty();
+            let (all_sats, active_sats) = get_satellites(st).await;
+            let st_bg = st.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let targets = if active_sats.is_empty() {
+                    &all_sats
+                } else {
+                    &active_sats
+                };
+                let url = st_bg.build_clip_url(&cid, with_fx);
+                play_announce(&st_bg, targets, &url).await;
+            });
+        }
+        blank = true;
+    }
+    blank
+}
+
 async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) {
     let Ok(up_stream) =
         TcpStream::connect((backend.upstream_host.as_str(), backend.upstream_port)).await
@@ -197,78 +257,9 @@ async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) 
             if ptype == "transcript" {
                 if let Ok(mut d) = serde_json::from_slice::<Value>(&data) {
                     let text = d["text"].as_str().unwrap_or("").to_string();
-                    let is_announce = st.announce_re.is_match(&text);
-                    let is_repeat = st.repeat_re.is_match(&text);
-                    let mut blank = false;
-                    if !text.trim().is_empty() {
-                        let audio = pcm.read().await;
-                        if !audio.is_empty() {
-                            let (rate, width, channels) = *fmt.read().await;
-                            let has_food = st.food_re.is_match(&text);
-                            let stored_pcm = if is_announce {
-                                let offset = audio::detect_smart_offset(
-                                    &audio, rate, width, channels, &st.cfg,
-                                );
-                                audio[offset..].to_vec()
-                            } else {
-                                audio.to_vec()
-                            };
-                            if !stored_pcm.is_empty() {
-                                let cid = store_clip(
-                                    &st,
-                                    &text,
-                                    stored_pcm,
-                                    (rate, width, channels),
-                                    is_announce,
-                                    has_food,
-                                )
-                                .await;
-                                if is_announce {
-                                    let st_bg = st.clone();
-                                    tokio::spawn(async move {
-                                        tokio::time::sleep(Duration::from_millis(100)).await;
-                                        let (all_sats, _) = get_satellites(&st_bg).await;
-                                        let has_dinner_bell =
-                                            !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
-                                        if has_food && has_dinner_bell {
-                                            play_announce(
-                                                &st_bg,
-                                                &all_sats,
-                                                &st_bg.cfg.dinner_bell_media_id,
-                                            )
-                                            .await;
-                                            tokio::time::sleep(Duration::from_secs(2)).await;
-                                        }
-                                        let with_fx = has_food && !has_dinner_bell;
-                                        let url = st_bg.build_clip_url(&cid, with_fx);
-                                        play_announce(&st_bg, &all_sats, &url).await;
-                                    });
-                                    blank = true;
-                                }
-                            }
-                        }
-                    }
-                    if is_repeat {
-                        if let Some(clip) = st.get_latest_announce().await {
-                            let cid = clip.id.clone();
-                            let with_fx =
-                                clip.has_food && st.cfg.dinner_bell_media_id.trim().is_empty();
-                            let (all_sats, active_sats) = get_satellites(&st).await;
-                            let st_bg = st.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                                let targets = if active_sats.is_empty() {
-                                    &all_sats
-                                } else {
-                                    &active_sats
-                                };
-                                let url = st_bg.build_clip_url(&cid, with_fx);
-                                play_announce(&st_bg, targets, &url).await;
-                            });
-                        }
-                        blank = true;
-                    }
-                    if blank {
+                    let pcm_snapshot = pcm.read().await.clone();
+                    let format = *fmt.read().await;
+                    if handle_transcript(&st, &text, &pcm_snapshot, format).await {
                         d["text"] = json!("");
                         data = serde_json::to_vec(&d).unwrap_or(data);
                     }
