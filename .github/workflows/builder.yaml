@@ -31,5 +31,5 @@ jobs:
           args: |
             --amd64
             --aarch64
-            --target wyoming_voice_cache
+            --target /data/wyoming_voice_cache
             --docker-hub ghcr.io/${{ github.repository_owner }}
