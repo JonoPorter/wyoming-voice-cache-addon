@@ -6,7 +6,7 @@ use axum::{
     http::{header, StatusCode},
     response::IntoResponse,
     routing::get,
-    Router,
+    Json, Router,
 };
 use crate::config::{resolve_lan_url, AppState, Backend, Clip, Config};
 use regex::Regex;
@@ -112,6 +112,45 @@ async fn play_announce(st: &AppState, targets: &[String], media_id: &str) {
         .await;
 }
 
+async fn store_clip(
+    st: &AppState,
+    text: &str,
+    pcm: Vec<u8>,
+    rate: u32,
+    width: u16,
+    channels: u16,
+    is_announce: bool,
+    has_food: bool,
+) -> String {
+    let cid = Uuid::new_v4().simple().to_string();
+    let now = Instant::now();
+    let timestamp_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    st.clips.write().await.insert(
+        cid.clone(),
+        Arc::new(Clip {
+            id: cid.clone(),
+            text: text.to_string(),
+            is_announce,
+            has_food,
+            pcm,
+            rate,
+            width,
+            channels,
+            created_at: now,
+            timestamp_epoch,
+            expires: now + Duration::from_secs(st.cfg.ttl_seconds),
+        }),
+    );
+    *st.latest_id.write().await = Some(cid.clone());
+    if is_announce {
+        *st.latest_announce_id.write().await = Some(cid.clone());
+    }
+    cid
+}
+
 async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) {
     let Ok(up_stream) =
         TcpStream::connect((backend.upstream_host.as_str(), backend.upstream_port)).await
@@ -158,70 +197,68 @@ async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) 
             if ptype == "transcript" {
                 if let Ok(mut d) = serde_json::from_slice::<Value>(&data) {
                     let text = d["text"].as_str().unwrap_or("").to_string();
-                    if st.announce_re.is_match(&text) {
+                    let is_announce = st.announce_re.is_match(&text);
+                    let is_repeat = st.repeat_re.is_match(&text);
+                    let mut blank = false;
+                    if !text.trim().is_empty() {
                         let audio = pcm.read().await;
                         if !audio.is_empty() {
                             let (rate, width, channels) = *fmt.read().await;
-                            let offset = audio::detect_smart_offset(&audio, rate, width, channels, &st.cfg);
-                            let trimmed = audio[offset..].to_vec();
-                            if !trimmed.is_empty() {
-                                let has_food = st.food_re.is_match(&text);
-                                let cid = Uuid::new_v4().simple().to_string();
-                                let now = Instant::now();
-                                let timestamp_epoch = SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs();
-                                st.clips.write().await.insert(
-                                    cid.clone(),
-                                    Arc::new(Clip {
-                                        id: cid.clone(),
-                                        text: text.clone(),
-                                        is_announce: true,
-                                        has_food,
-                                        pcm: trimmed,
-                                        rate,
-                                        width,
-                                        channels,
-                                        created_at: now,
-                                        timestamp_epoch,
-                                        expires: now + Duration::from_secs(st.cfg.ttl_seconds),
-                                    }),
-                                );
-                                *st.latest_id.write().await = Some(cid.clone());
-                                *st.latest_announce_id.write().await = Some(cid.clone());
-                                let st_bg = st.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                    let (all_sats, _) = get_satellites(&st_bg).await;
-                                    let has_dinner_bell = !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
-                                    if has_food && has_dinner_bell {
-                                        play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
-                                        tokio::time::sleep(Duration::from_secs(2)).await;
-                                    }
-                                    let with_fx = has_food && !has_dinner_bell;
-                                    let url = st_bg.build_clip_url(&cid, with_fx);
-                                    play_announce(&st_bg, &all_sats, &url).await;
-                                });
-                                d["text"] = json!("");
-                                data = serde_json::to_vec(&d).unwrap_or(data);
+                            let has_food = st.food_re.is_match(&text);
+                            let stored_pcm = if is_announce {
+                                let offset = audio::detect_smart_offset(&audio, rate, width, channels, &st.cfg);
+                                audio[offset..].to_vec()
+                            } else {
+                                audio.to_vec()
+                            };
+                            if !stored_pcm.is_empty() {
+                                let cid = store_clip(
+                                    &st,
+                                    &text,
+                                    stored_pcm,
+                                    rate,
+                                    width,
+                                    channels,
+                                    is_announce,
+                                    has_food,
+                                )
+                                .await;
+                                if is_announce {
+                                    let st_bg = st.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(100)).await;
+                                        let (all_sats, _) = get_satellites(&st_bg).await;
+                                        let has_dinner_bell = !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
+                                        if has_food && has_dinner_bell {
+                                            play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
+                                            tokio::time::sleep(Duration::from_secs(2)).await;
+                                        }
+                                        let with_fx = has_food && !has_dinner_bell;
+                                        let url = st_bg.build_clip_url(&cid, with_fx);
+                                        play_announce(&st_bg, &all_sats, &url).await;
+                                    });
+                                    blank = true;
+                                }
                             }
                         }
-                    } else if st.repeat_re.is_match(&text) {
-                        let (all_sats, active_sats) = get_satellites(&st).await;
-                        if let Some(cid) = st.latest_id.read().await.clone() {
-                            if let Some(clip) = st.get_clip(&cid).await {
-                                let with_fx = clip.has_food
-                                    && st.cfg.dinner_bell_media_id.trim().is_empty();
-                                let st_bg = st.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                    let targets = if active_sats.is_empty() { &all_sats } else { &active_sats };
-                                    let url = st_bg.build_clip_url(&cid, with_fx);
-                                    play_announce(&st_bg, targets, &url).await;
-                                });
-                            }
+                    }
+                    if is_repeat {
+                        if let Some(clip) = st.get_latest_announce().await {
+                            let cid = clip.id.clone();
+                            let with_fx = clip.has_food
+                                && st.cfg.dinner_bell_media_id.trim().is_empty();
+                            let (all_sats, active_sats) = get_satellites(&st).await;
+                            let st_bg = st.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                let targets = if active_sats.is_empty() { &all_sats } else { &active_sats };
+                                let url = st_bg.build_clip_url(&cid, with_fx);
+                                play_announce(&st_bg, targets, &url).await;
+                            });
                         }
+                        blank = true;
+                    }
+                    if blank {
                         d["text"] = json!("");
                         data = serde_json::to_vec(&d).unwrap_or(data);
                     }
@@ -271,6 +308,16 @@ async fn serve_wav(
     ([(header::CONTENT_TYPE, "audio/wav")], wav).into_response()
 }
 
+async fn serve_clips(
+    Query(q): Query<TokenQuery>,
+    State(st): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if st.cfg.api_token.is_empty() || q.token.as_deref() != Some(st.cfg.api_token.as_str()) {
+        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
+    }
+    Json(st.list_active_clips_json().await).into_response()
+}
+
 #[tokio::main]
 async fn main() {
     let cfg_str = fs::read_to_string("/data/options.json").expect("options.json missing");
@@ -298,24 +345,20 @@ async fn main() {
             let now = Instant::now();
             let mut clips = st_clean.clips.write().await;
             clips.retain(|_, c| c.expires > now);
-            let latest_expired = st_clean
-                .latest_id
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|id| !clips.contains_key(id));
-            let latest_announce_expired = st_clean
-                .latest_announce_id
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|id| !clips.contains_key(id));
-            drop(clips);
-            if latest_expired {
-                *st_clean.latest_id.write().await = None;
+            {
+                let mut latest = st_clean.latest_id.write().await;
+                if latest.as_ref().is_some_and(|id| !clips.contains_key(id)) {
+                    *latest = None;
+                }
             }
-            if latest_announce_expired {
-                *st_clean.latest_announce_id.write().await = None;
+            {
+                let mut latest_announce = st_clean.latest_announce_id.write().await;
+                if latest_announce
+                    .as_ref()
+                    .is_some_and(|id| !clips.contains_key(id))
+                {
+                    *latest_announce = None;
+                }
             }
         }
     });
@@ -334,6 +377,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/clip/:clip_file", get(serve_wav))
+        .route("/clips", get(serve_clips))
         .with_state(st);
     let http_listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
     axum::serve(http_listener, app).await.unwrap();
