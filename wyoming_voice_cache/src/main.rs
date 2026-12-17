@@ -361,15 +361,49 @@ async fn serve_wav(
     ([(header::CONTENT_TYPE, "audio/wav")], clip.wav.clone()).into_response()
 }
 
+async fn resolve_lan_url(http: &reqwest::Client, sup_token: &str, configured: &str) -> String {
+    let trimmed = configured.trim().trim_end_matches('/');
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    if let Ok(resp) = http
+        .get("http://supervisor/network/info")
+        .bearer_auth(sup_token)
+        .send()
+        .await
+    {
+        if let Ok(json) = resp.json::<Value>().await {
+            if let Some(ifaces) = json["data"]["interfaces"].as_array() {
+                for iface in ifaces {
+                    if iface["primary"].as_bool() == Some(true) {
+                        if let Some(addrs) = iface["ipv4"]["address"].as_array() {
+                            if let Some(cidr) = addrs.first().and_then(|v| v.as_str()) {
+                                let ip = cidr.split('/').next().unwrap_or("");
+                                if !ip.is_empty() {
+                                    return format!("http://{}:8080", ip);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "http://homeassistant.local:8080".to_string()
+}
+
 #[tokio::main]
 async fn main() {
     let cfg_str = fs::read_to_string("/data/options.json").expect("options.json missing");
-    let cfg: Config = serde_json::from_str(&cfg_str).expect("invalid options.json");
+    let mut cfg: Config = serde_json::from_str(&cfg_str).expect("invalid options.json");
+    let sup_token = env::var("SUPERVISOR_TOKEN").unwrap_or_default();
+    let http = reqwest::Client::new();
+    cfg.ha_lan_url = resolve_lan_url(&http, &sup_token, &cfg.ha_lan_url).await;
+    println!("Wyoming Voice Cache serving clips at {}", cfg.ha_lan_url);
 
     let st = Arc::new(AppState {
         cfg: cfg.clone(),
-        sup_token: env::var("SUPERVISOR_TOKEN").unwrap_or_default(),
-        http: reqwest::Client::new(),
+        sup_token, http,
         clips: RwLock::new(HashMap::new()),
         latest_id: RwLock::new(None),
         announce_re: Regex::new(r"(?i)^\s*(tell everyone|announce)\b[,:\s]*").unwrap(),

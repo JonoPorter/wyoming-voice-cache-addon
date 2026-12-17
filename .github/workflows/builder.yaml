@@ -32,10 +32,10 @@ jobs:
           context: "./wyoming_voice_cache"
           image: "ghcr.io/jonoporter/${{ matrix.arch }}-wyoming-voice-cache"
           image-tags: |
-            1.0.0
+            1.0.1
             latest
           push: "true"
-          version: "1.0.0"
+          version: "1.0.1"
           labels: |
             io.hass.type=addon
             io.hass.name=Wyoming Voice Cache & Announcer
