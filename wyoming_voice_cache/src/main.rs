@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod stt_bridge;
 
 use crate::config::{ensure_api_token, resolve_lan_url, AppState, Backend, Clip, Config};
 use axum::{
@@ -16,7 +17,7 @@ use std::{
     collections::HashMap,
     env, fs,
     path::Path as FsPath,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -26,7 +27,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+pub(crate) async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     r: &mut R,
 ) -> std::io::Result<Option<(Value, Vec<u8>, Vec<u8>)>> {
     let mut line = String::new();
@@ -47,7 +48,7 @@ async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     Ok(Some((hdr, data, payload)))
 }
 
-async fn write_pkt<W: AsyncWriteExt + Unpin>(
+pub(crate) async fn write_pkt<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     ptype: &str,
     data: &[u8],
@@ -151,7 +152,7 @@ async fn store_clip(
     cid
 }
 
-async fn handle_transcript(
+pub(crate) async fn handle_transcript(
     st: &Arc<AppState>,
     text: &str,
     pcm: &[u8],
@@ -383,6 +384,17 @@ async fn main() {
             }
         });
     }
+
+    let st_bridges = st.clone();
+    tokio::spawn(async move {
+        let running = Mutex::new(HashMap::new());
+        loop {
+            if stt_bridge::refresh_bridges(&st_bridges, &running).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
 
     let app = Router::new()
         .route("/clip/:clip_file", get(serve_wav))
