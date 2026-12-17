@@ -5,17 +5,136 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
     io::BufReader,
     net::{TcpListener, TcpStream},
+    sync::RwLock,
 };
 
 const PORTS_PATH: &str = "/data/stt_bridge_ports.json";
 const START_PORT: u16 = 10350;
 const VOICE_CACHE_ATTRIBUTION_URL: &str = "https://github.com/JonoPorter/wyoming-voice-cache-addon";
+
+struct DiscoveryHostnameState {
+    hostname: Option<String>,
+    failure_logged: bool,
+}
+
+static DISCOVERY_HOSTNAME: Mutex<DiscoveryHostnameState> = Mutex::new(DiscoveryHostnameState {
+    hostname: None,
+    failure_logged: false,
+});
+static ANNOUNCED_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+
+fn announced_ports() -> &'static Mutex<HashSet<u16>> {
+    ANNOUNCED_PORTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn build_discovery_json(hostname: &str, port: u16) -> Value {
+    json!({
+        "service": "wyoming",
+        "config": {
+            "uri": format!("tcp://{}:{}", hostname, port),
+        },
+    })
+}
+
+fn addon_hostname_from_info(info: &Value) -> Option<String> {
+    info["data"]["hostname"]
+        .as_str()
+        .map(str::trim)
+        .filter(|hostname| !hostname.is_empty())
+        .map(str::to_string)
+}
+
+async fn fetch_addon_hostname(st: &AppState) -> Option<String> {
+    let resp = st
+        .http
+        .get("http://supervisor/addons/self/info")
+        .bearer_auth(&st.sup_token)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let info = resp.json::<Value>().await.ok()?;
+    addon_hostname_from_info(&info)
+}
+
+async fn addon_hostname(st: &AppState) -> Option<String> {
+    {
+        let state = DISCOVERY_HOSTNAME.lock().unwrap();
+        if let Some(hostname) = &state.hostname {
+            return Some(hostname.clone());
+        }
+    }
+    let fetched = fetch_addon_hostname(st).await;
+    let mut state = DISCOVERY_HOSTNAME.lock().unwrap();
+    if let Some(hostname) = &state.hostname {
+        return Some(hostname.clone());
+    }
+    match fetched {
+        Some(hostname) => {
+            state.hostname = Some(hostname.clone());
+            Some(hostname)
+        }
+        None => {
+            if !state.failure_logged {
+                eprintln!(
+                    "Could not fetch add-on hostname from Supervisor; skipping discovery announcements"
+                );
+                state.failure_logged = true;
+            }
+            None
+        }
+    }
+}
+
+pub async fn announce_port(st: &AppState, port: u16, label: &str) {
+    let Some(hostname) = addon_hostname(st).await else {
+        return;
+    };
+    {
+        let mut announced = announced_ports().lock().unwrap();
+        if !announced.insert(port) {
+            return;
+        }
+    }
+    let result = st
+        .http
+        .post("http://supervisor/discovery")
+        .bearer_auth(&st.sup_token)
+        .json(&build_discovery_json(&hostname, port))
+        .send()
+        .await;
+    let announced = matches!(&result, Ok(resp) if resp.status().is_success());
+    if !announced {
+        // Release the claim so the next refresh retries this port.
+        announced_ports().lock().unwrap().remove(&port);
+    }
+    match result {
+        Ok(resp) if resp.status().is_success() => {
+            println!(
+                "Announced {} to Home Assistant as tcp://{}:{}",
+                label, hostname, port
+            );
+        }
+        Ok(resp) => {
+            eprintln!(
+                "Could not announce {} to Home Assistant: HTTP {}",
+                label,
+                resp.status().as_u16()
+            );
+        }
+        Err(err) => {
+            eprintln!("Could not announce {} to Home Assistant: {}", label, err);
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct BridgeEntity {
@@ -79,11 +198,10 @@ fn assign_ports(
     start: u16,
 ) -> BTreeMap<String, u16> {
     let mut assigned = BTreeMap::new();
-    let mut used = HashSet::new();
+    let mut used: HashSet<u16> = existing.values().copied().collect();
     for entity_id in entity_ids {
         if let Some(&port) = existing.get(entity_id) {
             assigned.insert(entity_id.clone(), port);
-            used.insert(port);
         }
     }
     for entity_id in entity_ids {
@@ -102,6 +220,17 @@ fn assign_ports(
         }
     }
     assigned
+}
+
+fn merge_saved_ports(
+    persisted: &BTreeMap<String, u16>,
+    assigned: &BTreeMap<String, u16>,
+) -> BTreeMap<String, u16> {
+    let mut saved = persisted.clone();
+    for (entity_id, port) in assigned {
+        saved.insert(entity_id.clone(), *port);
+    }
+    saved
 }
 
 fn load_ports(path: &Path) -> BTreeMap<String, u16> {
@@ -270,12 +399,34 @@ async fn transcribe_with_ha(
     }
 }
 
+async fn ensure_languages(
+    st: &AppState,
+    entity_id: &str,
+    languages: &RwLock<Vec<String>>,
+) -> Vec<String> {
+    {
+        let current = languages.read().await;
+        if !current.is_empty() {
+            return current.clone();
+        }
+    }
+    let fetched = fetch_languages(st, entity_id).await;
+    if fetched.is_empty() {
+        return Vec::new();
+    }
+    let mut current = languages.write().await;
+    if current.is_empty() {
+        *current = fetched;
+    }
+    current.clone()
+}
+
 async fn handle_bridge_conn(
     sock: TcpStream,
     st: Arc<AppState>,
     entity_id: String,
     friendly_name: String,
-    languages: Vec<String>,
+    languages: Arc<RwLock<Vec<String>>>,
 ) {
     let _ = sock.set_nodelay(true);
     let (read_half, mut write_half) = sock.into_split();
@@ -288,7 +439,8 @@ async fn handle_bridge_conn(
         let ptype = hdr["type"].as_str().unwrap_or("");
         match ptype {
             "describe" => {
-                let info = build_info_json(&friendly_name, &entity_id, &languages);
+                let current_languages = ensure_languages(&st, &entity_id, &languages).await;
+                let info = build_info_json(&friendly_name, &entity_id, &current_languages);
                 let info_data = serde_json::to_vec(&info).unwrap_or_default();
                 if write_pkt(&mut write_half, "info", &info_data, &[])
                     .await
@@ -324,7 +476,8 @@ async fn handle_bridge_conn(
                 pcm.extend_from_slice(&payload);
             }
             "audio-stop" => {
-                let picked = pick_language(requested_language.as_deref(), &languages);
+                let current_languages = ensure_languages(&st, &entity_id, &languages).await;
+                let picked = pick_language(requested_language.as_deref(), &current_languages);
                 let language = picked
                     .as_deref()
                     .or(requested_language.as_deref())
@@ -360,7 +513,7 @@ async fn serve_bridge(
     st: Arc<AppState>,
     entity_id: String,
     friendly_name: String,
-    languages: Vec<String>,
+    languages: Arc<RwLock<Vec<String>>>,
 ) {
     loop {
         if let Ok((sock, _)) = listener.accept().await {
@@ -374,6 +527,10 @@ async fn serve_bridge(
 }
 
 pub async fn refresh_bridges(st: &Arc<AppState>, running: &Mutex<HashMap<String, u16>>) -> bool {
+    for backend in &st.cfg.backends {
+        let label = format!("{}:{}", backend.upstream_host, backend.upstream_port);
+        announce_port(st, backend.listen_port, &label).await;
+    }
     let Some(entities) = fetch_stt_entities(st).await else {
         return false;
     };
@@ -392,8 +549,9 @@ pub async fn refresh_bridges(st: &Arc<AppState>, running: &Mutex<HashMap<String,
     let mut existing = persisted.clone();
     existing.extend(running_snapshot);
     let assigned = assign_ports(&entity_ids, &existing, &reserved, START_PORT);
-    if assigned != persisted {
-        if let Err(err) = save_ports(Path::new(PORTS_PATH), &assigned) {
+    let saved = merge_saved_ports(&persisted, &assigned);
+    if saved != persisted {
+        if let Err(err) = save_ports(Path::new(PORTS_PATH), &saved) {
             eprintln!("Could not save STT bridge ports: {}", err);
         }
     }
@@ -406,7 +564,7 @@ pub async fn refresh_bridges(st: &Arc<AppState>, running: &Mutex<HashMap<String,
         let Some(&port) = assigned.get(&entity.entity_id) else {
             continue;
         };
-        let languages = fetch_languages(st, &entity.entity_id).await;
+        let languages = Arc::new(RwLock::new(fetch_languages(st, &entity.entity_id).await));
         let listener = match TcpListener::bind(("0.0.0.0", port)).await {
             Ok(listener) => listener,
             Err(err) => {
@@ -436,6 +594,15 @@ pub async fn refresh_bridges(st: &Arc<AppState>, running: &Mutex<HashMap<String,
             entity.friendly_name,
             languages,
         ));
+    }
+    let running_ports: Vec<(String, u16)> = running
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(entity_id, port)| (entity_id.clone(), *port))
+        .collect();
+    for (entity_id, port) in running_ports {
+        announce_port(st, port, &entity_id).await;
     }
     true
 }
@@ -505,9 +672,37 @@ mod tests {
         let ids = strings(&["stt.a", "stt.b", "stt.c"]);
         let assigned = assign_ports(&ids, &existing, &reserved, 10350);
         assert_eq!(assigned.get("stt.a"), Some(&10352));
-        assert_eq!(assigned.get("stt.b"), Some(&10350));
-        assert_eq!(assigned.get("stt.c"), Some(&10353));
+        assert_eq!(assigned.get("stt.b"), Some(&10353));
+        assert_eq!(assigned.get("stt.c"), Some(&10354));
         assert!(!assigned.contains_key("stt.old"));
+    }
+
+    #[test]
+    fn assign_ports_does_not_reuse_missing_entity_port() {
+        let existing = BTreeMap::from([("stt.missing".to_string(), 10350u16)]);
+        let reserved = HashSet::new();
+        let assigned = assign_ports(&strings(&["stt.new"]), &existing, &reserved, 10350);
+        assert_eq!(assigned.get("stt.new"), Some(&10351));
+        let saved = merge_saved_ports(&existing, &assigned);
+        assert_eq!(saved.get("stt.missing"), Some(&10350));
+        assert_eq!(saved.get("stt.new"), Some(&10351));
+    }
+
+    #[test]
+    fn saved_port_file_keeps_missing_entity_port() {
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("wvc-missing-ports-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stt_bridge_ports.json");
+        let persisted = BTreeMap::from([("stt.missing".to_string(), 10350u16)]);
+        save_ports(&path, &persisted).unwrap();
+        let assigned = assign_ports(&strings(&["stt.new"]), &persisted, &HashSet::new(), 10350);
+        let saved = merge_saved_ports(&persisted, &assigned);
+        save_ports(&path, &saved).unwrap();
+        let reloaded = load_ports(&path);
+        assert_eq!(reloaded.get("stt.missing"), Some(&10350));
+        assert_eq!(reloaded.get("stt.new"), Some(&10351));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -543,6 +738,17 @@ mod tests {
         assert_eq!(model["installed"], true);
         assert!(model["version"].is_null());
         assert_eq!(model["languages"], json!(["en", "de"]));
+    }
+
+    #[test]
+    fn discovery_json_has_wyoming_uri() {
+        assert_eq!(
+            build_discovery_json("wyoming_voice_cache", 10350),
+            json!({
+                "service": "wyoming",
+                "config": { "uri": "tcp://wyoming_voice_cache:10350" }
+            })
+        );
     }
 
     #[test]

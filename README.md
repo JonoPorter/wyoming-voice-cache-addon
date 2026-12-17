@@ -4,7 +4,9 @@ A Home Assistant add-on repository with one add-on:
 
 ## Wyoming Voice Cache & Announcer
 
-A RAM-only proxy between Home Assistant and your Wyoming speech-to-text server (such as Whisper).
+A RAM-only cache in front of your Home Assistant speech-to-text services (Whisper, onnx-asr,
+Speech-to-Phrase, ...). Every speech-to-text entity gets a cached "(Voice Cache)" version that
+appears under **Discovered**; no addresses to type.
 
 - Say **"Tell everyone …"** or **"Announce …"** and your own recorded voice is played on every
   Assist satellite, with the wake phrase trimmed off.
@@ -21,7 +23,8 @@ Full setup, all configuration options and the HTTP API are in
 1. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories**.
 2. Add `https://github.com/JonoPorter/wyoming-voice-cache-addon`.
 3. Install **Wyoming Voice Cache & Announcer**, and start it. The clip address and `api_token` are set up automatically.
-4. Point the Wyoming speech-to-text integration at the add-on instead of Whisper (see the docs).
+4. Click **Add** on its entries under **Settings → Devices & services → Wyoming Protocol → Discovered**,
+   then pick the "(Voice Cache)" speech-to-text in your voice assistant (see the docs).
 
 ## HTTP API at a glance
 

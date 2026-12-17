@@ -1,8 +1,9 @@
 # Wyoming Voice Cache & Announcer
 
-This add-on sits between Home Assistant and your speech-to-text server (for example the Whisper
-add-on). Home Assistant talks to this add-on as if it were Whisper, and the add-on passes everything
-through unchanged. Along the way it keeps a short-lived copy of what was said, in RAM only.
+This add-on sits between Home Assistant and your speech-to-text services (Whisper, onnx-asr,
+Speech-to-Phrase, ...). For every speech-to-text entity in Home Assistant it offers a cached
+version, such as **"onnx-asr (Voice Cache)"**, that gives exactly the same text. Along the way it
+keeps a short-lived copy of what was said, in RAM only.
 
 - **Announcements:** say *"Tell everyone dinner is ready"* or *"Announce, the car is here"*. The
   wake phrase is cut off and **your own recorded voice** is played on every Assist satellite.
@@ -16,13 +17,21 @@ through unchanged. Along the way it keeps a short-lived copy of what was said, i
 
 ## Setup
 
-1. Install and start the add-on.
-2. Under **Configuration**, check `backends`
-   (by default it forwards port `10301` to the Whisper add-on at `core-whisper:10300`).
-3. In **Settings → Devices & services → Wyoming Protocol**, add (or change) the speech-to-text
-   service to point at this add-on's hostname (shown on the add-on's Info page) and the
-   `listen_port` of a backend, for example port `10301`, instead of pointing at Whisper directly.
-4. Use that speech-to-text service in your Assist pipeline.
+1. Install and start the add-on. No configuration is needed.
+2. Go to **Settings → Devices & services → Wyoming Protocol**. Under **Discovered**, click
+   **Add** on each entry from this add-on (one per speech-to-text entity).
+3. In **Settings → Voice assistants**, open your assistant and set **Speech-to-text** to the
+   "(Voice Cache)" version of the service you already use, for example
+   **onnx-asr (Voice Cache)**. To take the add-on out of the loop, switch back.
+
+### How it works
+
+On start (and every 5 minutes) the add-on lists Home Assistant's `stt.*` entities. Each one gets
+its own Wyoming port, starting at `10350`; the assignment is saved in the add-on's storage, so a
+service keeps its port across restarts. When you speak, Home Assistant sends the audio to that
+port; the add-on keeps a copy and passes the audio on to the real entity through Home Assistant's
+speech-to-text API, so the text is exactly what that entity would return. Its own "(Voice Cache)"
+entities are skipped, so it can never call itself. New entities are picked up within 5 minutes.
 
 ## Configuration options
 
@@ -39,7 +48,7 @@ through unchanged. Along the way it keeps a short-lived copy of what was said, i
 | `fallback_trim_ms` | `1000` | Amount cut off when no clear pause is found. |
 | `silence_rms_threshold` | `450` | Loudness below which audio counts as silence when looking for that pause. Raise it in noisy rooms. |
 | `api_token` | *(blank)* | Secret required on every HTTP request. Leave it blank and the add-on generates a random 64-character token on first start and saves it here (reveal it with the eye icon). The old placeholder `change-me-to-a-random-secret` is replaced the same way. If saving fails, the token is printed once in the add-on log. |
-| `backends` | one Whisper backend | List of STT servers to proxy. Each entry has `listen_port` (port this add-on listens on), `upstream_host` and `upstream_port` (the real STT server). |
+| `backends` | *(empty)* | Optional extra Wyoming speech-to-text servers that are not in Home Assistant. Each entry has `listen_port` (port this add-on listens on, below `10350`), `upstream_host` and `upstream_port` (the real server). These are announced under **Discovered** too. Not needed for services Home Assistant already knows. |
 
 ## HTTP API
 

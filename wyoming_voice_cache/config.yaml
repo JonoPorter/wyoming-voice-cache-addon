@@ -1,11 +1,13 @@
 name: "Wyoming Voice Cache & Announcer"
 description: "Multi-STT RAM-only proxy for raw voice announcements and room-targeted repeat"
-version: "1.2.0"
+version: "1.3.0"
 slug: "wyoming_voice_cache"
 image: "ghcr.io/jonoporter/{arch}-wyoming-voice-cache"
 init: false
 homeassistant_api: true
 hassio_api: true
+discovery:
+  - wyoming
 arch:
   - amd64
   - aarch64

@@ -16,6 +16,8 @@ over HTTP (container port 8080, host port 18765 by default) and expire after `tt
 - `wyoming_voice_cache/` — the add-on: `config.yaml` (add-on options and schema), `Dockerfile`,
   `build.yaml`, `Cargo.toml`, `src/`.
 - `wyoming_voice_cache/src/main.rs` — Wyoming proxy, HTTP clip server, startup.
+- `wyoming_voice_cache/src/stt_bridge.rs` — per-`stt.*`-entity Wyoming servers that forward to Home
+  Assistant's STT API, plus Supervisor discovery.
 - `wyoming_voice_cache/src/config.rs`, `src/audio.rs` — config/state types and audio code
   (trimming, chime, WAV). Added by an unfinished Gemini change; see git history.
 - `repository.yaml` — Home Assistant add-on repository metadata.

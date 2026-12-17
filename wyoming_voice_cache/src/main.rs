@@ -34,7 +34,7 @@ pub(crate) async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     if r.read_line(&mut line).await? == 0 {
         return Ok(None);
     }
-    let hdr: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+    let mut hdr: Value = serde_json::from_str(&line).unwrap_or(json!({}));
     let d_len = hdr["data_length"].as_u64().unwrap_or(0) as usize;
     let p_len = hdr["payload_length"].as_u64().unwrap_or(0) as usize;
     let mut data = vec![0u8; d_len];
@@ -44,6 +44,20 @@ pub(crate) async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     let mut payload = vec![0u8; p_len];
     if p_len > 0 {
         r.read_exact(&mut payload).await?;
+    }
+    if let Some(Value::Object(inline)) = hdr.get("data").cloned() {
+        let mut merged = Value::Object(inline);
+        if let Ok(Value::Object(separate)) = serde_json::from_slice::<Value>(&data) {
+            if let Some(merged_object) = merged.as_object_mut() {
+                for (key, value) in separate {
+                    merged_object.insert(key, value);
+                }
+            }
+        }
+        data = serde_json::to_vec(&merged).unwrap_or_default();
+        if let Some(header_object) = hdr.as_object_mut() {
+            header_object.remove("data");
+        }
     }
     Ok(Some((hdr, data, payload)))
 }
@@ -374,6 +388,11 @@ async fn main() {
     });
 
     for b in cfg.backends {
+        let label = format!("{}:{}", b.upstream_host, b.upstream_port);
+        let st_announce = st.clone();
+        tokio::spawn(async move {
+            stt_bridge::announce_port(&st_announce, b.listen_port, &label).await;
+        });
         let st_b = st.clone();
         tokio::spawn(async move {
             let listener = TcpListener::bind(("0.0.0.0", b.listen_port)).await.unwrap();
@@ -388,11 +407,13 @@ async fn main() {
     let st_bridges = st.clone();
     tokio::spawn(async move {
         let running = Mutex::new(HashMap::new());
+        let mut first_success = false;
         loop {
             if stt_bridge::refresh_bridges(&st_bridges, &running).await {
-                break;
+                first_success = true;
             }
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            let delay = if first_success { 300 } else { 30 };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
         }
     });
 
@@ -402,4 +423,86 @@ async fn main() {
         .with_state(st);
     let http_listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
     axum::serve(http_listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_packet(hdr: &str, data: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = hdr.as_bytes().to_vec();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(data);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn read_pkt_reads_data_section_only() {
+        let data = br#"{"rate":16000}"#;
+        let hdr = format!(r#"{{"type":"audio-start","data_length":{}}}"#, data.len());
+        let bytes = make_packet(&hdr, data, &[]);
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "audio-start");
+        assert!(hdr.get("data").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"rate": 16000})
+        );
+        assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_pkt_reads_inline_data_object() {
+        let bytes = b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000}}\n".to_vec();
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "audio-start");
+        assert!(hdr.get("data").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"rate": 16000})
+        );
+        assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_pkt_merges_inline_and_separate_data_with_separate_winning() {
+        let separate = br#"{"language":"de","b":2}"#;
+        let hdr = format!(
+            r#"{{"type":"transcribe","data":{{"language":"en","a":1}},"data_length":{}}}"#,
+            separate.len()
+        );
+        let bytes = make_packet(&hdr, separate, &[]);
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "transcribe");
+        assert!(hdr.get("data").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"language": "de", "a": 1, "b": 2})
+        );
+        assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_pkt_reads_payload_bytes() {
+        let data = br#"{"rate":16000}"#;
+        let payload = [0u8, 1, 2, 3, 255];
+        let hdr = format!(
+            r#"{{"type":"audio-chunk","data_length":{},"payload_length":{}}}"#,
+            data.len(),
+            payload.len()
+        );
+        let bytes = make_packet(&hdr, data, &payload);
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, read_payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "audio-chunk");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"rate": 16000})
+        );
+        assert_eq!(read_payload, payload);
+    }
 }

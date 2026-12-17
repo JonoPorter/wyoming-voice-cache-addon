@@ -7,8 +7,8 @@ your diff and re-runs `scripts/verify.sh`. Do exactly the task described, nothin
 
 - Work only inside the current Git working tree (`git rev-parse --show-toplevel`). Never hardcode an
   absolute path.
-- This is a Home Assistant add-on written in Rust. It proxies the Wyoming speech-to-text protocol
-  between Home Assistant and STT servers, keeps "announce" voice clips in RAM, and plays them on
+- This is a Home Assistant add-on written in Rust. It offers a cached Wyoming speech-to-text
+  service for every Home Assistant `stt.*` entity (and proxies optional manual Wyoming backends), keeps "announce" voice clips in RAM, and plays them on
   Assist satellites through the Supervisor API. Clips are served over HTTP on container port 8080 (host port 18765 by default).
 
 ## Project layout
@@ -18,6 +18,9 @@ your diff and re-runs `scripts/verify.sh`. Do exactly the task described, nothin
 - `wyoming_voice_cache/src/main.rs` — Wyoming packet read/write, the proxy (`handle_conn`), the
   HTTP clip server (`serve_wav`), the cleanup loop and `main`.
 - `wyoming_voice_cache/src/config.rs` — `Config`, `Backend`, `Clip`, `AppState`, LAN URL detection.
+- `wyoming_voice_cache/src/stt_bridge.rs` — one Wyoming ASR server per `stt.*` entity (ports from
+  10350, saved in `/data/stt_bridge_ports.json`), forwarding audio to Home Assistant's
+  `/api/stt/<entity>` API; Supervisor discovery announcements.
 - `wyoming_voice_cache/src/audio.rs` — RMS, wake-phrase trimming, the dinner-triangle chime, WAV
   building.
 - `wyoming_voice_cache/Dockerfile`, `build.yaml`, `.github/workflows/` — image build. Do not change.
