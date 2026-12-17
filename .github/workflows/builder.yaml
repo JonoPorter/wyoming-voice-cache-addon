@@ -6,10 +6,15 @@ on:
 
 permissions:
   contents: read
+  id-token: write
   packages: write
 
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, aarch64]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -18,18 +23,19 @@ jobs:
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
 
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+      - name: Build and push ${{ matrix.arch }} image
+        uses: home-assistant/builder/actions/build-image@2026.09.0
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push add-on
-        uses: home-assistant/builder@2025.03.0
-        with:
-          args: |
-            --amd64
-            --aarch64
-            --target /data/wyoming_voice_cache
-            --docker-hub ghcr.io/${{ github.repository_owner }}
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          context: "./wyoming_voice_cache"
+          image: "ghcr.io/${{ github.repository_owner }}/${{ matrix.arch }}-wyoming-voice-cache"
+          image-tags: |
+            1.0.0
+            latest
+          push: "true"
+          version: "1.0.0"
+          labels: |
+            io.hass.type=addon
+            io.hass.name=Wyoming Voice Cache & Announcer
+            io.hass.description=Multi-STT RAM-only proxy for raw voice announcements and room-targeted repeat
