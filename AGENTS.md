@@ -9,7 +9,7 @@ your diff and re-runs `scripts/verify.sh`. Do exactly the task described, nothin
   absolute path.
 - This is a Home Assistant add-on written in Rust. It proxies the Wyoming speech-to-text protocol
   between Home Assistant and STT servers, keeps "announce" voice clips in RAM, and plays them on
-  Assist satellites through the Supervisor API. Clips are served over HTTP on port 8080.
+  Assist satellites through the Supervisor API. Clips are served over HTTP on container port 8080 (host port 18765 by default).
 
 ## Project layout
 
@@ -62,9 +62,11 @@ Before you report a change as done, run from the repo root:
 scripts/verify.sh
 ```
 
-It runs the Debug build, `cargo test`, the Release build, a check that `config.yaml` options and
-schema have the same keys, and a check for stray untracked files. It prints `VERIFY: ALL PASS` or
-`VERIFY: FAILED (<steps>)`.
+It runs `rustfmt --check`, `clippy -D warnings`, the Debug build, `cargo test`, the Release build, a
+check that `config.yaml` options and schema have the same keys, the add-on Docker image build, an HTTP
+smoke test against that image, and a check for stray untracked files. It prints `VERIFY: ALL PASS`
+or `VERIFY: FAILED (<steps>)`. Run `cargo fmt` before verifying, and fix clippy warnings rather than
+silencing them with `#[allow]`.
 
 - Include the `PASS:` / `FAIL:` lines and the `VERIFY:` line in your reply.
 - A `FAIL: git status` usually means a stray file. Delete it if it is junk. If it is a new file the

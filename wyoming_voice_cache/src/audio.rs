@@ -6,15 +6,21 @@ pub fn frame_rms(frame_bytes: &[u8]) -> f64 {
     }
     let mut sum_sq = 0.0f64;
     let mut count = 0usize;
-    for chunk in frame_bytes.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
+    for chunk in frame_bytes.as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk) as f64;
         sum_sq += sample * sample;
         count += 1;
     }
     (sum_sq / count as f64).sqrt()
 }
 
-pub fn detect_smart_offset(pcm: &[u8], rate: u32, width: u16, channels: u16, cfg: &Config) -> usize {
+pub fn detect_smart_offset(
+    pcm: &[u8],
+    rate: u32,
+    width: u16,
+    channels: u16,
+    cfg: &Config,
+) -> usize {
     let bytes_per_ms = (rate as usize * width as usize * channels as usize) / 1000;
     if bytes_per_ms == 0 || width != 2 {
         return pcm.len().min(cfg.fallback_trim_ms * bytes_per_ms);
@@ -215,7 +221,7 @@ mod tests {
     fn detect_smart_offset_finds_cut_after_silent_gap() {
         let cfg = test_config();
         let mut pcm = sine_pcm(16000, 600, 440.0, 10000.0);
-        pcm.extend(std::iter::repeat(0u8).take(200 * 32));
+        pcm.extend(std::iter::repeat_n(0u8, 200 * 32));
         pcm.extend(sine_pcm(16000, 400, 440.0, 10000.0));
         let offset = detect_smart_offset(&pcm, 16000, 2, 1, &cfg);
         assert_eq!(offset, 730 * 32);

@@ -9,7 +9,7 @@ speech-to-text servers (for example `core-whisper`) as a transparent proxy. When
 with "tell everyone" / "announce", it keeps the raw recorded voice in RAM, trims the wake phrase off
 the front, and plays that voice clip on every Assist satellite. "Repeat" / "say that again" replays
 the last clip. Food words ("dinner", "pizza", ...) add a dinner-triangle chime first. Clips are served
-over HTTP on port 8080 and expire after `ttl_seconds`.
+over HTTP (container port 8080, host port 18765 by default) and expire after `ttl_seconds`.
 
 ## Where things are
 
@@ -56,9 +56,12 @@ cd "$(git rev-parse --show-toplevel)" && opencode run "<task prompt>"
 
 ## Verification
 
-`scripts/verify.sh` (run from the repo root) is the gate for every change. It runs the Debug build,
-`cargo test`, the Release build, a check that `config.yaml` options and schema list the same keys,
-and a check for stray untracked files. It prints `VERIFY: ALL PASS` or `VERIFY: FAILED (<steps>)`.
+`scripts/verify.sh` (run from the repo root) is the gate for every change. It runs `rustfmt --check`,
+`clippy -D warnings`, the Debug build, `cargo test`, the Release build, a check that `config.yaml`
+options and schema list the same keys, the real add-on Docker image build (amd64), an HTTP smoke test
+against that image (token checks, empty `/clips`, 404s), and a check for stray untracked files. It
+prints `VERIFY: ALL PASS` or `VERIFY: FAILED (<steps>)`. Docker is used directly, or through
+`sg docker` when the shell predates the user's `docker` group membership.
 
 The real add-on can only run inside Home Assistant (it needs `/data/options.json`, the Supervisor
 API and Assist satellites). Say plainly in reports what was only build/unit-tested and what still
@@ -72,6 +75,10 @@ needs a real test on the user's Home Assistant.
 - **Never merge or push to `main` unless the user asks in this conversation**: a push to `main`
   publishes new add-on images to everyone who installed it. When they ask, merge with
   `git merge --no-ff`, run `scripts/verify.sh` on `main`, then push.
+- Pushes use SSH with the repo's own deploy key (`~/.ssh/forge_wyoming_voice_cache`, set in this repo's
+  `core.sshCommand`). `gh` is logged in with a fine-grained token for this repo only (Actions read/write,
+  Contents read): after pushing to `main`, follow the build with `gh run list` / `gh run watch` and read
+  failures with `gh run view <id> --log-failed`. Do not read `~/.config/gh/hosts.yml`.
 - When a change alters add-on behaviour or options, bump `version` in `config.yaml` (users only get
   an update when it changes) — but only as part of a release the user asked for.
 - Never force-push, rewrite published history, run `reset --hard` or `clean`, stash automatically,

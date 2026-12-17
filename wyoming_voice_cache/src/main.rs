@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 
+use crate::config::{ensure_api_token, resolve_lan_url, AppState, Backend, Clip, Config};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
@@ -8,13 +9,13 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use crate::config::{resolve_lan_url, AppState, Backend, Clip, Config};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     env, fs,
+    path::Path as FsPath,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -116,12 +117,11 @@ async fn store_clip(
     st: &AppState,
     text: &str,
     pcm: Vec<u8>,
-    rate: u32,
-    width: u16,
-    channels: u16,
+    format: (u32, u16, u16),
     is_announce: bool,
     has_food: bool,
 ) -> String {
+    let (rate, width, channels) = format;
     let cid = Uuid::new_v4().simple().to_string();
     let now = Instant::now();
     let timestamp_epoch = SystemTime::now()
@@ -206,7 +206,9 @@ async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) 
                             let (rate, width, channels) = *fmt.read().await;
                             let has_food = st.food_re.is_match(&text);
                             let stored_pcm = if is_announce {
-                                let offset = audio::detect_smart_offset(&audio, rate, width, channels, &st.cfg);
+                                let offset = audio::detect_smart_offset(
+                                    &audio, rate, width, channels, &st.cfg,
+                                );
                                 audio[offset..].to_vec()
                             } else {
                                 audio.to_vec()
@@ -216,9 +218,7 @@ async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) 
                                     &st,
                                     &text,
                                     stored_pcm,
-                                    rate,
-                                    width,
-                                    channels,
+                                    (rate, width, channels),
                                     is_announce,
                                     has_food,
                                 )
@@ -228,9 +228,15 @@ async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) 
                                     tokio::spawn(async move {
                                         tokio::time::sleep(Duration::from_millis(100)).await;
                                         let (all_sats, _) = get_satellites(&st_bg).await;
-                                        let has_dinner_bell = !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
+                                        let has_dinner_bell =
+                                            !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
                                         if has_food && has_dinner_bell {
-                                            play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
+                                            play_announce(
+                                                &st_bg,
+                                                &all_sats,
+                                                &st_bg.cfg.dinner_bell_media_id,
+                                            )
+                                            .await;
                                             tokio::time::sleep(Duration::from_secs(2)).await;
                                         }
                                         let with_fx = has_food && !has_dinner_bell;
@@ -245,13 +251,17 @@ async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) 
                     if is_repeat {
                         if let Some(clip) = st.get_latest_announce().await {
                             let cid = clip.id.clone();
-                            let with_fx = clip.has_food
-                                && st.cfg.dinner_bell_media_id.trim().is_empty();
+                            let with_fx =
+                                clip.has_food && st.cfg.dinner_bell_media_id.trim().is_empty();
                             let (all_sats, active_sats) = get_satellites(&st).await;
                             let st_bg = st.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(100)).await;
-                                let targets = if active_sats.is_empty() { &all_sats } else { &active_sats };
+                                let targets = if active_sats.is_empty() {
+                                    &all_sats
+                                } else {
+                                    &active_sats
+                                };
                                 let url = st_bg.build_clip_url(&cid, with_fx);
                                 play_announce(&st_bg, targets, &url).await;
                             });
@@ -324,6 +334,14 @@ async fn main() {
     let mut cfg: Config = serde_json::from_str(&cfg_str).expect("invalid options.json");
     let sup_token = env::var("SUPERVISOR_TOKEN").unwrap_or_default();
     let http = reqwest::Client::new();
+    ensure_api_token(
+        &http,
+        &sup_token,
+        &mut cfg,
+        FsPath::new("/data/generated_api_token"),
+        FsPath::new("/data/options.json"),
+    )
+    .await;
     cfg.ha_lan_url = resolve_lan_url(&http, &sup_token, &cfg.ha_lan_url).await;
     println!("Wyoming Voice Cache serving clips at {}", cfg.ha_lan_url);
 
