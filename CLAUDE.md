@@ -75,6 +75,10 @@ needs a real test on the user's Home Assistant.
 - **Never merge or push to `main` unless the user asks in this conversation**: a push to `main`
   publishes new add-on images to everyone who installed it. When they ask, merge with
   `git merge --no-ff`, run `scripts/verify.sh` on `main`, then push.
+- Pushes use SSH with the repo's own deploy key (`~/.ssh/forge_wyoming_voice_cache`, set in this repo's
+  `core.sshCommand`). `gh` is logged in with a fine-grained token for this repo only (Actions read/write,
+  Contents read): after pushing to `main`, follow the build with `gh run list` / `gh run watch` and read
+  failures with `gh run view <id> --log-failed`. Do not read `~/.config/gh/hosts.yml`.
 - When a change alters add-on behaviour or options, bump `version` in `config.yaml` (users only get
   an update when it changes) — but only as part of a release the user asked for.
 - Never force-push, rewrite published history, run `reset --hard` or `clean`, stash automatically,
