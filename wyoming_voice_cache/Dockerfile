@@ -1,4 +1,4 @@
-ARG BUILD_FROM=alpine:3.20
+ARG BUILD_FROM
 FROM rust:1.83-alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /build
