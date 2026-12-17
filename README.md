@@ -20,12 +20,12 @@ Full setup, all configuration options and the HTTP API are in
 
 1. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories**.
 2. Add `https://github.com/JonoPorter/wyoming-voice-cache-addon`.
-3. Install **Wyoming Voice Cache & Announcer**, set `api_token`, and start it.
+3. Install **Wyoming Voice Cache & Announcer**, and start it. The clip address and `api_token` are set up automatically.
 4. Point the Wyoming speech-to-text integration at the add-on instead of Whisper (see the docs).
 
 ## HTTP API at a glance
 
-All endpoints are on port 8080 and require `?token=<api_token>`.
+All endpoints are on host port 18765 by default and require `?token=<api_token>`.
 
 | Endpoint | Returns |
 | --- | --- |

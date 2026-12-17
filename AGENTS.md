@@ -9,7 +9,7 @@ your diff and re-runs `scripts/verify.sh`. Do exactly the task described, nothin
   absolute path.
 - This is a Home Assistant add-on written in Rust. It proxies the Wyoming speech-to-text protocol
   between Home Assistant and STT servers, keeps "announce" voice clips in RAM, and plays them on
-  Assist satellites through the Supervisor API. Clips are served over HTTP on port 8080.
+  Assist satellites through the Supervisor API. Clips are served over HTTP on container port 8080 (host port 18765 by default).
 
 ## Project layout
 

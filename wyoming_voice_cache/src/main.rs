@@ -1,7 +1,7 @@
 mod audio;
 mod config;
 
-use crate::config::{resolve_lan_url, AppState, Backend, Clip, Config};
+use crate::config::{ensure_api_token, resolve_lan_url, AppState, Backend, Clip, Config};
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     env, fs,
+    path::Path as FsPath,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -333,6 +334,14 @@ async fn main() {
     let mut cfg: Config = serde_json::from_str(&cfg_str).expect("invalid options.json");
     let sup_token = env::var("SUPERVISOR_TOKEN").unwrap_or_default();
     let http = reqwest::Client::new();
+    ensure_api_token(
+        &http,
+        &sup_token,
+        &mut cfg,
+        FsPath::new("/data/generated_api_token"),
+        FsPath::new("/data/options.json"),
+    )
+    .await;
     cfg.ha_lan_url = resolve_lan_url(&http, &sup_token, &cfg.ha_lan_url).await;
     println!("Wyoming Voice Cache serving clips at {}", cfg.ha_lan_url);
 

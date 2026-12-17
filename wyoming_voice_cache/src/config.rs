@@ -1,8 +1,13 @@
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{collections::HashMap, fs, path::Path, sync::Arc, time::Instant};
 use tokio::sync::RwLock;
+use uuid::Uuid;
+
+const OLD_EXAMPLE_LAN_URL: &str = "http://192.168.1.100:8080";
+const PLACEHOLDER_API_TOKEN: &str = "change-me-to-a-random-secret";
+const DEFAULT_HOST_PORT: u16 = 18765;
 
 fn default_triangle_base_freq() -> f64 {
     2150.0
@@ -189,35 +194,157 @@ impl AppState {
     }
 }
 
-pub async fn resolve_lan_url(http: &reqwest::Client, sup_token: &str, configured: &str) -> String {
-    let trimmed = configured.trim().trim_end_matches('/');
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
-    }
-    if let Ok(resp) = http
-        .get("http://supervisor/network/info")
-        .bearer_auth(sup_token)
-        .send()
-        .await
-    {
-        if let Ok(json) = resp.json::<Value>().await {
-            if let Some(ifaces) = json["data"]["interfaces"].as_array() {
-                for iface in ifaces {
-                    if iface["primary"].as_bool() == Some(true) {
-                        if let Some(addrs) = iface["ipv4"]["address"].as_array() {
-                            if let Some(cidr) = addrs.first().and_then(|v| v.as_str()) {
-                                let ip = cidr.split('/').next().unwrap_or("");
-                                if !ip.is_empty() {
-                                    return format!("http://{}:8080", ip);
-                                }
-                            }
-                        }
+fn trim_lan_url(value: &str) -> &str {
+    value.trim().trim_end_matches('/')
+}
+
+pub fn is_auto_lan_url(configured: &str) -> bool {
+    let trimmed = trim_lan_url(configured);
+    trimmed.is_empty() || trimmed == OLD_EXAMPLE_LAN_URL
+}
+
+pub fn primary_ipv4_from_network_info(info: &Value) -> Option<String> {
+    let ifaces = info["data"]["interfaces"].as_array()?;
+    for iface in ifaces {
+        if iface["primary"].as_bool() == Some(true) {
+            if let Some(addrs) = iface["ipv4"]["address"].as_array() {
+                if let Some(cidr) = addrs.first().and_then(|v| v.as_str()) {
+                    let ip = cidr.split('/').next().unwrap_or("");
+                    if !ip.is_empty() {
+                        return Some(ip.to_string());
                     }
                 }
             }
         }
     }
-    "http://homeassistant.local:8080".to_string()
+    None
+}
+
+pub fn host_port_from_addon_info(info: &Value) -> Option<u16> {
+    info["data"]["network"]["8080/tcp"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+}
+
+async fn fetch_host_port(http: &reqwest::Client, sup_token: &str) -> Option<u16> {
+    let resp = http
+        .get("http://supervisor/addons/self/info")
+        .bearer_auth(sup_token)
+        .send()
+        .await
+        .ok()?;
+    let info = resp.json::<Value>().await.ok()?;
+    host_port_from_addon_info(&info)
+}
+
+async fn fetch_primary_ipv4(http: &reqwest::Client, sup_token: &str) -> Option<String> {
+    let resp = http
+        .get("http://supervisor/network/info")
+        .bearer_auth(sup_token)
+        .send()
+        .await
+        .ok()?;
+    let info = resp.json::<Value>().await.ok()?;
+    primary_ipv4_from_network_info(&info)
+}
+
+pub async fn resolve_lan_url(http: &reqwest::Client, sup_token: &str, configured: &str) -> String {
+    if !is_auto_lan_url(configured) {
+        return trim_lan_url(configured).to_string();
+    }
+    let port = fetch_host_port(http, sup_token)
+        .await
+        .unwrap_or(DEFAULT_HOST_PORT);
+    match fetch_primary_ipv4(http, sup_token).await {
+        Some(ip) => format!("http://{}:{}", ip, port),
+        None => format!("http://homeassistant.local:{}", port),
+    }
+}
+
+fn is_placeholder_api_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    trimmed.is_empty() || trimmed == PLACEHOLDER_API_TOKEN
+}
+
+fn generate_api_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+pub fn resolve_api_token(cfg: &mut Config, generated_token_path: &Path) -> Option<String> {
+    if !is_placeholder_api_token(&cfg.api_token) {
+        return None;
+    }
+    let existing = fs::read_to_string(generated_token_path)
+        .ok()
+        .map(|contents| contents.trim().to_string())
+        .filter(|contents| !contents.is_empty());
+    let token = match existing {
+        Some(token) => token,
+        None => {
+            let token = generate_api_token();
+            if let Err(err) = fs::write(generated_token_path, &token) {
+                println!(
+                    "Could not write generated api_token to {}: {}",
+                    generated_token_path.display(),
+                    err
+                );
+            }
+            token
+        }
+    };
+    cfg.api_token = token.clone();
+    Some(token)
+}
+
+fn options_payload_with_token(options_path: &Path, token: &str) -> Option<Value> {
+    let raw = fs::read_to_string(options_path).ok()?;
+    let mut options: Value = serde_json::from_str(&raw).ok()?;
+    if !options.is_object() {
+        return None;
+    }
+    options["api_token"] = json!(token);
+    Some(json!({ "options": options }))
+}
+
+pub async fn post_api_token_to_options(
+    http: &reqwest::Client,
+    sup_token: &str,
+    options_path: &Path,
+    token: &str,
+) -> bool {
+    let Some(payload) = options_payload_with_token(options_path, token) else {
+        return false;
+    };
+    let Ok(resp) = http
+        .post("http://supervisor/addons/self/options")
+        .bearer_auth(sup_token)
+        .json(&payload)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    resp.status().is_success()
+}
+
+pub async fn ensure_api_token(
+    http: &reqwest::Client,
+    sup_token: &str,
+    cfg: &mut Config,
+    generated_token_path: &Path,
+    options_path: &Path,
+) {
+    let Some(token) = resolve_api_token(cfg, generated_token_path) else {
+        return;
+    };
+    if post_api_token_to_options(http, sup_token, options_path, &token).await {
+        println!("Generated api_token and saved it to the add-on Configuration tab");
+    } else {
+        println!(
+            "Generated api_token: {} (could not save it to the add-on options; it is kept in /data/generated_api_token)",
+            token
+        );
+    }
 }
 
 #[cfg(test)]
@@ -263,22 +390,26 @@ mod tests {
         );
     }
 
+    fn test_config() -> Config {
+        Config {
+            ha_lan_url: "http://home.local:8080".to_string(),
+            dinner_bell_media_id: String::new(),
+            triangle_base_freq: 2150.0,
+            triangle_duration_ms: 1500,
+            triangle_volume: 50,
+            ttl_seconds: 300,
+            min_trim_ms: 450,
+            max_trim_ms: 1800,
+            fallback_trim_ms: 1000,
+            silence_rms_threshold: 450.0,
+            api_token: "tok".to_string(),
+            backends: Vec::new(),
+        }
+    }
+
     fn test_state() -> AppState {
         AppState {
-            cfg: Config {
-                ha_lan_url: "http://home.local:8080".to_string(),
-                dinner_bell_media_id: String::new(),
-                triangle_base_freq: 2150.0,
-                triangle_duration_ms: 1500,
-                triangle_volume: 50,
-                ttl_seconds: 300,
-                min_trim_ms: 450,
-                max_trim_ms: 1800,
-                fallback_trim_ms: 1000,
-                silence_rms_threshold: 450.0,
-                api_token: "tok".to_string(),
-                backends: Vec::new(),
-            },
+            cfg: test_config(),
             sup_token: String::new(),
             http: reqwest::Client::new(),
             clips: RwLock::new(HashMap::new()),
@@ -432,5 +563,116 @@ mod tests {
             "http://home.local:8080/clip/newer_fx.wav?token=tok"
         );
         assert!(clips[0]["age_seconds"].is_u64());
+    }
+
+    #[test]
+    fn is_auto_lan_url_treats_empty_and_old_example_as_auto() {
+        assert!(is_auto_lan_url(""));
+        assert!(is_auto_lan_url("   "));
+        assert!(is_auto_lan_url("http://192.168.1.100:8080"));
+        assert!(is_auto_lan_url(" http://192.168.1.100:8080/ "));
+        assert!(!is_auto_lan_url("http://192.168.1.50:18765"));
+        assert!(!is_auto_lan_url("http://homeassistant.local:18765"));
+    }
+
+    #[test]
+    fn primary_ipv4_from_network_info_reads_primary_interface() {
+        let info = json!({
+            "data": {
+                "interfaces": [
+                    {"primary": false, "ipv4": {"address": ["10.0.0.2/24"]}},
+                    {"primary": true, "ipv4": {"address": ["192.168.1.25/24"]}}
+                ]
+            }
+        });
+        assert_eq!(
+            primary_ipv4_from_network_info(&info),
+            Some("192.168.1.25".to_string())
+        );
+        assert_eq!(primary_ipv4_from_network_info(&json!({})), None);
+    }
+
+    #[test]
+    fn host_port_from_addon_info_reads_port_and_handles_null() {
+        let info = json!({"data": {"network": {"8080/tcp": 18765}}});
+        assert_eq!(host_port_from_addon_info(&info), Some(18765));
+        let disabled = json!({"data": {"network": {"8080/tcp": null}}});
+        assert_eq!(host_port_from_addon_info(&disabled), None);
+        assert_eq!(host_port_from_addon_info(&json!({"data": {}})), None);
+    }
+
+    fn temp_token_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("wvc-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn empty_and_placeholder_api_token_are_replaced_with_64_hex_chars() {
+        for configured in ["", "   ", "change-me-to-a-random-secret"] {
+            let dir = temp_token_dir();
+            let token_path = dir.join("generated_api_token");
+            let mut cfg = test_config();
+            cfg.api_token = configured.to_string();
+            let token = resolve_api_token(&mut cfg, &token_path).expect("token should be replaced");
+            assert_eq!(cfg.api_token, token);
+            assert_eq!(token.len(), 64);
+            assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_eq!(
+                fs::read_to_string(&token_path).unwrap().trim(),
+                token.as_str()
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn real_api_token_is_kept_untouched() {
+        let dir = temp_token_dir();
+        let token_path = dir.join("generated_api_token");
+        let mut cfg = test_config();
+        cfg.api_token = "  real-secret-token  ".to_string();
+        assert_eq!(resolve_api_token(&mut cfg, &token_path), None);
+        assert_eq!(cfg.api_token, "  real-secret-token  ");
+        assert!(!token_path.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn existing_generated_api_token_file_is_reused() {
+        let dir = temp_token_dir();
+        let token_path = dir.join("generated_api_token");
+        fs::write(&token_path, "existing-generated-token\n").unwrap();
+        let mut cfg = test_config();
+        cfg.api_token = "change-me-to-a-random-secret".to_string();
+        assert_eq!(
+            resolve_api_token(&mut cfg, &token_path),
+            Some("existing-generated-token".to_string())
+        );
+        assert_eq!(cfg.api_token, "existing-generated-token");
+        assert_eq!(
+            fs::read_to_string(&token_path).unwrap(),
+            "existing-generated-token\n"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn options_payload_updates_api_token_without_touching_other_options() {
+        let dir = temp_token_dir();
+        let options_path = dir.join("options.json");
+        fs::write(
+            &options_path,
+            r#"{"ha_lan_url":"http://192.168.1.100:8080","api_token":"old","ttl_seconds":300}"#,
+        )
+        .unwrap();
+        let payload = options_payload_with_token(&options_path, "newtoken").unwrap();
+        assert_eq!(payload["options"]["api_token"], "newtoken");
+        assert_eq!(
+            payload["options"]["ha_lan_url"],
+            "http://192.168.1.100:8080"
+        );
+        assert_eq!(payload["options"]["ttl_seconds"], 300);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

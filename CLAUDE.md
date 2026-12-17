@@ -9,7 +9,7 @@ speech-to-text servers (for example `core-whisper`) as a transparent proxy. When
 with "tell everyone" / "announce", it keeps the raw recorded voice in RAM, trims the wake phrase off
 the front, and plays that voice clip on every Assist satellite. "Repeat" / "say that again" replays
 the last clip. Food words ("dinner", "pizza", ...) add a dinner-triangle chime first. Clips are served
-over HTTP on port 8080 and expire after `ttl_seconds`.
+over HTTP (container port 8080, host port 18765 by default) and expire after `ttl_seconds`.
 
 ## Where things are
 
