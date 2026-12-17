@@ -1,5 +1,6 @@
 mod audio;
 mod config;
+mod stt_bridge;
 
 use crate::config::{ensure_api_token, resolve_lan_url, AppState, Backend, Clip, Config};
 use axum::{
@@ -16,7 +17,7 @@ use std::{
     collections::HashMap,
     env, fs,
     path::Path as FsPath,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -26,14 +27,14 @@ use tokio::{
 };
 use uuid::Uuid;
 
-async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
+pub(crate) async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     r: &mut R,
 ) -> std::io::Result<Option<(Value, Vec<u8>, Vec<u8>)>> {
     let mut line = String::new();
     if r.read_line(&mut line).await? == 0 {
         return Ok(None);
     }
-    let hdr: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+    let mut hdr: Value = serde_json::from_str(&line).unwrap_or(json!({}));
     let d_len = hdr["data_length"].as_u64().unwrap_or(0) as usize;
     let p_len = hdr["payload_length"].as_u64().unwrap_or(0) as usize;
     let mut data = vec![0u8; d_len];
@@ -44,10 +45,24 @@ async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     if p_len > 0 {
         r.read_exact(&mut payload).await?;
     }
+    if let Some(Value::Object(inline)) = hdr.get("data").cloned() {
+        let mut merged = Value::Object(inline);
+        if let Ok(Value::Object(separate)) = serde_json::from_slice::<Value>(&data) {
+            if let Some(merged_object) = merged.as_object_mut() {
+                for (key, value) in separate {
+                    merged_object.insert(key, value);
+                }
+            }
+        }
+        data = serde_json::to_vec(&merged).unwrap_or_default();
+        if let Some(header_object) = hdr.as_object_mut() {
+            header_object.remove("data");
+        }
+    }
     Ok(Some((hdr, data, payload)))
 }
 
-async fn write_pkt<W: AsyncWriteExt + Unpin>(
+pub(crate) async fn write_pkt<W: AsyncWriteExt + Unpin>(
     w: &mut W,
     ptype: &str,
     data: &[u8],
@@ -151,6 +166,66 @@ async fn store_clip(
     cid
 }
 
+pub(crate) async fn handle_transcript(
+    st: &Arc<AppState>,
+    text: &str,
+    pcm: &[u8],
+    format: (u32, u16, u16),
+) -> bool {
+    let is_announce = st.announce_re.is_match(text);
+    let is_repeat = st.repeat_re.is_match(text);
+    let mut blank = false;
+    if !text.trim().is_empty() && !pcm.is_empty() {
+        let (rate, width, channels) = format;
+        let has_food = st.food_re.is_match(text);
+        let stored_pcm = if is_announce {
+            let offset = audio::detect_smart_offset(pcm, rate, width, channels, &st.cfg);
+            pcm[offset..].to_vec()
+        } else {
+            pcm.to_vec()
+        };
+        if !stored_pcm.is_empty() {
+            let cid = store_clip(st, text, stored_pcm, format, is_announce, has_food).await;
+            if is_announce {
+                let st_bg = st.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let (all_sats, _) = get_satellites(&st_bg).await;
+                    let has_dinner_bell = !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
+                    if has_food && has_dinner_bell {
+                        play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    let with_fx = has_food && !has_dinner_bell;
+                    let url = st_bg.build_clip_url(&cid, with_fx);
+                    play_announce(&st_bg, &all_sats, &url).await;
+                });
+                blank = true;
+            }
+        }
+    }
+    if is_repeat {
+        if let Some(clip) = st.get_latest_announce().await {
+            let cid = clip.id.clone();
+            let with_fx = clip.has_food && st.cfg.dinner_bell_media_id.trim().is_empty();
+            let (all_sats, active_sats) = get_satellites(st).await;
+            let st_bg = st.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let targets = if active_sats.is_empty() {
+                    &all_sats
+                } else {
+                    &active_sats
+                };
+                let url = st_bg.build_clip_url(&cid, with_fx);
+                play_announce(&st_bg, targets, &url).await;
+            });
+        }
+        blank = true;
+    }
+    blank
+}
+
 async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) {
     let Ok(up_stream) =
         TcpStream::connect((backend.upstream_host.as_str(), backend.upstream_port)).await
@@ -197,78 +272,9 @@ async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) 
             if ptype == "transcript" {
                 if let Ok(mut d) = serde_json::from_slice::<Value>(&data) {
                     let text = d["text"].as_str().unwrap_or("").to_string();
-                    let is_announce = st.announce_re.is_match(&text);
-                    let is_repeat = st.repeat_re.is_match(&text);
-                    let mut blank = false;
-                    if !text.trim().is_empty() {
-                        let audio = pcm.read().await;
-                        if !audio.is_empty() {
-                            let (rate, width, channels) = *fmt.read().await;
-                            let has_food = st.food_re.is_match(&text);
-                            let stored_pcm = if is_announce {
-                                let offset = audio::detect_smart_offset(
-                                    &audio, rate, width, channels, &st.cfg,
-                                );
-                                audio[offset..].to_vec()
-                            } else {
-                                audio.to_vec()
-                            };
-                            if !stored_pcm.is_empty() {
-                                let cid = store_clip(
-                                    &st,
-                                    &text,
-                                    stored_pcm,
-                                    (rate, width, channels),
-                                    is_announce,
-                                    has_food,
-                                )
-                                .await;
-                                if is_announce {
-                                    let st_bg = st.clone();
-                                    tokio::spawn(async move {
-                                        tokio::time::sleep(Duration::from_millis(100)).await;
-                                        let (all_sats, _) = get_satellites(&st_bg).await;
-                                        let has_dinner_bell =
-                                            !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
-                                        if has_food && has_dinner_bell {
-                                            play_announce(
-                                                &st_bg,
-                                                &all_sats,
-                                                &st_bg.cfg.dinner_bell_media_id,
-                                            )
-                                            .await;
-                                            tokio::time::sleep(Duration::from_secs(2)).await;
-                                        }
-                                        let with_fx = has_food && !has_dinner_bell;
-                                        let url = st_bg.build_clip_url(&cid, with_fx);
-                                        play_announce(&st_bg, &all_sats, &url).await;
-                                    });
-                                    blank = true;
-                                }
-                            }
-                        }
-                    }
-                    if is_repeat {
-                        if let Some(clip) = st.get_latest_announce().await {
-                            let cid = clip.id.clone();
-                            let with_fx =
-                                clip.has_food && st.cfg.dinner_bell_media_id.trim().is_empty();
-                            let (all_sats, active_sats) = get_satellites(&st).await;
-                            let st_bg = st.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                                let targets = if active_sats.is_empty() {
-                                    &all_sats
-                                } else {
-                                    &active_sats
-                                };
-                                let url = st_bg.build_clip_url(&cid, with_fx);
-                                play_announce(&st_bg, targets, &url).await;
-                            });
-                        }
-                        blank = true;
-                    }
-                    if blank {
+                    let pcm_snapshot = pcm.read().await.clone();
+                    let format = *fmt.read().await;
+                    if handle_transcript(&st, &text, &pcm_snapshot, format).await {
                         d["text"] = json!("");
                         data = serde_json::to_vec(&d).unwrap_or(data);
                     }
@@ -382,6 +388,11 @@ async fn main() {
     });
 
     for b in cfg.backends {
+        let label = format!("{}:{}", b.upstream_host, b.upstream_port);
+        let st_announce = st.clone();
+        tokio::spawn(async move {
+            stt_bridge::announce_port(&st_announce, b.listen_port, &label).await;
+        });
         let st_b = st.clone();
         tokio::spawn(async move {
             let listener = TcpListener::bind(("0.0.0.0", b.listen_port)).await.unwrap();
@@ -393,10 +404,105 @@ async fn main() {
         });
     }
 
+    let st_bridges = st.clone();
+    tokio::spawn(async move {
+        let running = Mutex::new(HashMap::new());
+        let mut first_success = false;
+        loop {
+            if stt_bridge::refresh_bridges(&st_bridges, &running).await {
+                first_success = true;
+            }
+            let delay = if first_success { 300 } else { 30 };
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+    });
+
     let app = Router::new()
         .route("/clip/:clip_file", get(serve_wav))
         .route("/clips", get(serve_clips))
         .with_state(st);
     let http_listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
     axum::serve(http_listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_packet(hdr: &str, data: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = hdr.as_bytes().to_vec();
+        bytes.push(b'\n');
+        bytes.extend_from_slice(data);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn read_pkt_reads_data_section_only() {
+        let data = br#"{"rate":16000}"#;
+        let hdr = format!(r#"{{"type":"audio-start","data_length":{}}}"#, data.len());
+        let bytes = make_packet(&hdr, data, &[]);
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "audio-start");
+        assert!(hdr.get("data").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"rate": 16000})
+        );
+        assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_pkt_reads_inline_data_object() {
+        let bytes = b"{\"type\":\"audio-start\",\"data\":{\"rate\":16000}}\n".to_vec();
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "audio-start");
+        assert!(hdr.get("data").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"rate": 16000})
+        );
+        assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_pkt_merges_inline_and_separate_data_with_separate_winning() {
+        let separate = br#"{"language":"de","b":2}"#;
+        let hdr = format!(
+            r#"{{"type":"transcribe","data":{{"language":"en","a":1}},"data_length":{}}}"#,
+            separate.len()
+        );
+        let bytes = make_packet(&hdr, separate, &[]);
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "transcribe");
+        assert!(hdr.get("data").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"language": "de", "a": 1, "b": 2})
+        );
+        assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_pkt_reads_payload_bytes() {
+        let data = br#"{"rate":16000}"#;
+        let payload = [0u8, 1, 2, 3, 255];
+        let hdr = format!(
+            r#"{{"type":"audio-chunk","data_length":{},"payload_length":{}}}"#,
+            data.len(),
+            payload.len()
+        );
+        let bytes = make_packet(&hdr, data, &payload);
+        let mut reader = tokio::io::BufReader::new(&bytes[..]);
+        let (hdr, data, read_payload) = read_pkt(&mut reader).await.unwrap().unwrap();
+        assert_eq!(hdr["type"], "audio-chunk");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&data).unwrap(),
+            json!({"rate": 16000})
+        );
+        assert_eq!(read_payload, payload);
+    }
 }

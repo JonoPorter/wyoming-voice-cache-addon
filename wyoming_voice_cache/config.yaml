@@ -1,11 +1,13 @@
 name: "Wyoming Voice Cache & Announcer"
 description: "Multi-STT RAM-only proxy for raw voice announcements and room-targeted repeat"
-version: "1.2.0"
+version: "1.3.0"
 slug: "wyoming_voice_cache"
 image: "ghcr.io/jonoporter/{arch}-wyoming-voice-cache"
 init: false
 homeassistant_api: true
 hassio_api: true
+discovery:
+  - wyoming
 arch:
   - amd64
   - aarch64
@@ -25,10 +27,7 @@ options:
   fallback_trim_ms: 1000
   silence_rms_threshold: 450
   api_token: ""
-  backends:
-    - listen_port: 10301
-      upstream_host: "core-whisper"
-      upstream_port: 10300
+  backends: []
 schema:
   ha_lan_url: "str?"
   dinner_bell_media_id: str
