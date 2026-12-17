@@ -149,3 +149,92 @@ pub fn render_wav(
     wav.extend_from_slice(voice_pcm);
     wav
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> Config {
+        Config {
+            ha_lan_url: String::new(),
+            dinner_bell_media_id: String::new(),
+            triangle_base_freq: 2150.0,
+            triangle_duration_ms: 1500,
+            triangle_volume: 50,
+            ttl_seconds: 300,
+            min_trim_ms: 450,
+            max_trim_ms: 1800,
+            fallback_trim_ms: 1000,
+            silence_rms_threshold: 450.0,
+            api_token: String::new(),
+            backends: Vec::new(),
+        }
+    }
+
+    fn sine_pcm(rate: u32, ms: usize, freq: f64, amp: f64) -> Vec<u8> {
+        let samples = (rate as usize * ms) / 1000;
+        let mut out = Vec::with_capacity(samples * 2);
+        for i in 0..samples {
+            let t = i as f64 / rate as f64;
+            let sample = (amp * (2.0 * std::f64::consts::PI * freq * t).sin()) as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn wav_header_has_expected_fields() {
+        let hdr = create_wav_header(1000, 16000, 2, 1);
+        assert_eq!(&hdr[0..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(hdr[4..8].try_into().unwrap()), 36 + 1000);
+        assert_eq!(&hdr[8..16], b"WAVEfmt ");
+        assert_eq!(u32::from_le_bytes(hdr[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(hdr[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(hdr[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(hdr[24..28].try_into().unwrap()), 16000);
+        assert_eq!(u32::from_le_bytes(hdr[28..32].try_into().unwrap()), 32000);
+        assert_eq!(u16::from_le_bytes(hdr[32..34].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(hdr[34..36].try_into().unwrap()), 16);
+        assert_eq!(&hdr[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(hdr[40..44].try_into().unwrap()), 1000);
+    }
+
+    #[test]
+    fn render_wav_length_with_and_without_chime() {
+        let cfg = test_config();
+        let voice = vec![1u8; 320];
+        let clean = render_wav(&voice, 16000, 2, 1, false, &cfg);
+        assert_eq!(clean.len(), 44 + voice.len());
+        let chime = generate_triangle_pcm(16000, 2, 1, &cfg);
+        let with_fx = render_wav(&voice, 16000, 2, 1, true, &cfg);
+        assert_eq!(with_fx.len(), 44 + chime.len() + voice.len());
+        assert!(with_fx.len() > clean.len());
+    }
+
+    #[test]
+    fn detect_smart_offset_finds_cut_after_silent_gap() {
+        let cfg = test_config();
+        let mut pcm = sine_pcm(16000, 600, 440.0, 10000.0);
+        pcm.extend(std::iter::repeat(0u8).take(200 * 32));
+        pcm.extend(sine_pcm(16000, 400, 440.0, 10000.0));
+        let offset = detect_smart_offset(&pcm, 16000, 2, 1, &cfg);
+        assert_eq!(offset, 730 * 32);
+    }
+
+    #[test]
+    fn detect_smart_offset_uses_fallback_without_gap() {
+        let cfg = test_config();
+        let pcm = sine_pcm(16000, 1200, 440.0, 10000.0);
+        let offset = detect_smart_offset(&pcm, 16000, 2, 1, &cfg);
+        assert_eq!(offset, 1000 * 32);
+    }
+
+    #[test]
+    fn triangle_volume_zero_is_silent() {
+        let mut cfg = test_config();
+        cfg.triangle_volume = 0;
+        let pcm = generate_triangle_pcm(16000, 2, 1, &cfg);
+        assert!(!pcm.is_empty());
+        assert!(pcm.iter().all(|&b| b == 0));
+    }
+}

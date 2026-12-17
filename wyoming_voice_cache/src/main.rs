@@ -1,3 +1,6 @@
+mod audio;
+mod config;
+
 use axum::{
     extract::{Path, Query, State},
     http::{header, StatusCode},
@@ -5,6 +8,7 @@ use axum::{
     routing::get,
     Router,
 };
+use crate::config::{resolve_lan_url, AppState, Backend, Clip, Config};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -12,7 +16,7 @@ use std::{
     collections::HashMap,
     env, fs,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -20,177 +24,6 @@ use tokio::{
     sync::RwLock,
 };
 use uuid::Uuid;
-
-#[derive(Deserialize, Clone)]
-struct Backend {
-    listen_port: u16,
-    upstream_host: String,
-    upstream_port: u16,
-}
-
-#[derive(Deserialize, Clone)]
-struct Config {
-    ha_lan_url: String,
-    dinner_bell_media_id: String,
-    ttl_seconds: u64,
-    min_trim_ms: usize,
-    max_trim_ms: usize,
-    fallback_trim_ms: usize,
-    silence_rms_threshold: f64,
-    api_token: String,
-    backends: Vec<Backend>,
-}
-
-struct Clip {
-    wav: Vec<u8>,
-    expires: Instant,
-}
-
-struct AppState {
-    cfg: Config,
-    sup_token: String,
-    http: reqwest::Client,
-    clips: RwLock<HashMap<String, Clip>>,
-    latest_id: RwLock<Option<String>>,
-    announce_re: Regex,
-    repeat_re: Regex,
-    food_re: Regex,
-}
-
-fn frame_rms(frame_bytes: &[u8]) -> f64 {
-    if frame_bytes.len() < 2 {
-        return 0.0;
-    }
-    let mut sum_sq = 0.0f64;
-    let mut count = 0usize;
-    for chunk in frame_bytes.chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64;
-        sum_sq += sample * sample;
-        count += 1;
-    }
-    (sum_sq / count as f64).sqrt()
-}
-
-fn detect_smart_offset(pcm: &[u8], rate: u32, width: u16, channels: u16, cfg: &Config) -> usize {
-    let bytes_per_ms = (rate as usize * width as usize * channels as usize) / 1000;
-    if bytes_per_ms == 0 || width != 2 {
-        return pcm.len().min(cfg.fallback_trim_ms * bytes_per_ms);
-    }
-
-    let frame_ms = 20usize;
-    let frame_bytes = frame_ms * bytes_per_ms;
-    let min_byte = pcm.len().min(cfg.min_trim_ms * bytes_per_ms);
-    let max_byte = pcm.len().min(cfg.max_trim_ms * bytes_per_ms);
-
-    let mut pos = min_byte;
-    let mut silent_frames = 0usize;
-    let mut saw_pause = false;
-
-    while pos + frame_bytes <= max_byte {
-        let rms = frame_rms(&pcm[pos..pos + frame_bytes]);
-        if rms < cfg.silence_rms_threshold {
-            silent_frames += 1;
-            if silent_frames >= 3 {
-                saw_pause = true;
-            }
-        } else if saw_pause {
-            let lead_in = 3 * frame_bytes;
-            return pos.saturating_sub(lead_in);
-        } else {
-            silent_frames = 0;
-        }
-        pos += frame_bytes;
-    }
-
-    pcm.len().min(cfg.fallback_trim_ms * bytes_per_ms)
-}
-
-fn generate_dinner_bell_pcm(rate: u32, width: u16, channels: u16) -> Vec<u8> {
-    if width != 2 {
-        return Vec::new();
-    }
-    // Classic 3-strike steel chuckwagon dinner triangle (two quick taps + lingering ring)
-    let strikes: &[(f64, f64, f64)] = &[
-        (0.00, 0.25, 0.70), // Strike 1
-        (0.18, 0.25, 0.75), // Strike 2
-        (0.36, 1.15, 1.00), // Strike 3 (rings out)
-    ];
-    let base_freq = 2150.0f64;
-    // Inharmonic steel bar partials (ratio, amplitude, decay_rate)
-    let partials: &[(f64, f64, f64)] = &[
-        (1.000, 0.55, 3.2),
-        (2.756, 0.35, 5.5),
-        (5.404, 0.20, 9.0),
-        (8.933, 0.10, 14.0),
-    ];
-    let total_sec = 1.50;
-    let total_samples = (rate as f64 * total_sec) as usize;
-    let mut out = Vec::with_capacity(total_samples * 2 * channels as usize);
-
-    for i in 0..total_samples {
-        let t = i as f64 / rate as f64;
-        let mut mix = 0.0f64;
-        let shimmer = 0.88 + 0.12 * (2.0 * std::f64::consts::PI * 16.0 * t).sin();
-
-        for &(start, dur, gain) in strikes {
-            if t >= start && t <= start + dur {
-                let dt = t - start;
-                let attack = (dt / 0.0015).min(1.0);
-                let release = if dt > dur - 0.03 {
-                    ((dur - dt) / 0.03).max(0.0)
-                } else {
-                    1.0
-                };
-                let mut strike_sum = 0.0f64;
-                for &(ratio, amp, decay) in partials {
-                    let freq = base_freq * ratio;
-                    if freq < (rate as f64 * 0.45) {
-                        strike_sum += amp
-                            * (-dt * decay).exp()
-                            * (2.0 * std::f64::consts::PI * freq * dt).sin();
-                    }
-                }
-                mix += gain * attack * release * strike_sum;
-            }
-        }
-        let sample = ((mix * shimmer).clamp(-1.0, 1.0) * 14500.0) as i16;
-        let bytes = sample.to_le_bytes();
-        for _ in 0..channels {
-            out.extend_from_slice(&bytes);
-        }
-    }
-    out
-}
-
-fn build_wav(pcm: &[u8], rate: u32, width: u16, channels: u16, cfg: &Config, prepend_bell: bool) -> Vec<u8> {
-    let offset = detect_smart_offset(pcm, rate, width, channels, cfg);
-    let voice_data = &pcm[offset..];
-    let bell_pcm = if prepend_bell {
-        generate_dinner_bell_pcm(rate, width, channels)
-    } else {
-        Vec::new()
-    };
-    let data_len = (bell_pcm.len() + voice_data.len()) as u32;
-    let byte_rate = rate * width as u32 * channels as u32;
-    let block_align = width * channels;
-
-    let mut wav = Vec::with_capacity(44 + data_len as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&channels.to_le_bytes());
-    wav.extend_from_slice(&rate.to_le_bytes());
-    wav.extend_from_slice(&byte_rate.to_le_bytes());
-    wav.extend_from_slice(&block_align.to_le_bytes());
-    wav.extend_from_slice(&(width * 8).to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_len.to_le_bytes());
-    wav.extend_from_slice(&bell_pcm);
-    wav.extend_from_slice(voice_data);
-    wav
-}
 
 async fn read_pkt<R: AsyncBufReadExt + AsyncReadExt + Unpin>(
     r: &mut R,
@@ -279,8 +112,8 @@ async fn play_announce(st: &AppState, targets: &[String], media_id: &str) {
         .await;
 }
 
-async fn handle_conn(mut ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) {
-    let Ok(mut up_stream) =
+async fn handle_conn(ha_stream: TcpStream, backend: Backend, st: Arc<AppState>) {
+    let Ok(up_stream) =
         TcpStream::connect((backend.upstream_host.as_str(), backend.upstream_port)).await
     else {
         return;
@@ -329,51 +162,62 @@ async fn handle_conn(mut ha_stream: TcpStream, backend: Backend, st: Arc<AppStat
                         let audio = pcm.read().await;
                         if !audio.is_empty() {
                             let (rate, width, channels) = *fmt.read().await;
-                            let has_food = st.food_re.is_match(&text);
-                            let use_builtin_bell = has_food && st.cfg.dinner_bell_media_id.trim().is_empty();
-                            let wav = build_wav(&audio, rate, width, channels, &st.cfg, use_builtin_bell);
-                            let cid = Uuid::new_v4().simple().to_string();
-                            st.clips.write().await.insert(
-                                cid.clone(),
-                                Clip {
-                                    wav,
-                                    expires: Instant::now() + Duration::from_secs(st.cfg.ttl_seconds),
-                                },
-                            );
-                            *st.latest_id.write().await = Some(cid.clone());
-                            let st_bg = st.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                                let (all_sats, _) = get_satellites(&st_bg).await;
-                                if has_food && !st_bg.cfg.dinner_bell_media_id.trim().is_empty() {
-                                    play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
-                                    tokio::time::sleep(Duration::from_secs(2)).await;
-                                }
-                                let url = format!(
-                                    "{}/clip/{}.wav?token={}",
-                                    st_bg.cfg.ha_lan_url.trim_end_matches('/'),
-                                    cid,
-                                    st_bg.cfg.api_token
+                            let offset = audio::detect_smart_offset(&audio, rate, width, channels, &st.cfg);
+                            let trimmed = audio[offset..].to_vec();
+                            if !trimmed.is_empty() {
+                                let has_food = st.food_re.is_match(&text);
+                                let cid = Uuid::new_v4().simple().to_string();
+                                let now = Instant::now();
+                                let timestamp_epoch = SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                st.clips.write().await.insert(
+                                    cid.clone(),
+                                    Arc::new(Clip {
+                                        id: cid.clone(),
+                                        text: text.clone(),
+                                        is_announce: true,
+                                        has_food,
+                                        pcm: trimmed,
+                                        rate,
+                                        width,
+                                        channels,
+                                        created_at: now,
+                                        timestamp_epoch,
+                                        expires: now + Duration::from_secs(st.cfg.ttl_seconds),
+                                    }),
                                 );
-                                play_announce(&st_bg, &all_sats, &url).await;
-                            });
-                            d["text"] = json!("");
-                            data = serde_json::to_vec(&d).unwrap_or(data);
+                                *st.latest_id.write().await = Some(cid.clone());
+                                *st.latest_announce_id.write().await = Some(cid.clone());
+                                let st_bg = st.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                    let (all_sats, _) = get_satellites(&st_bg).await;
+                                    let has_dinner_bell = !st_bg.cfg.dinner_bell_media_id.trim().is_empty();
+                                    if has_food && has_dinner_bell {
+                                        play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                    }
+                                    let with_fx = has_food && !has_dinner_bell;
+                                    let url = st_bg.build_clip_url(&cid, with_fx);
+                                    play_announce(&st_bg, &all_sats, &url).await;
+                                });
+                                d["text"] = json!("");
+                                data = serde_json::to_vec(&d).unwrap_or(data);
+                            }
                         }
                     } else if st.repeat_re.is_match(&text) {
                         let (all_sats, active_sats) = get_satellites(&st).await;
                         if let Some(cid) = st.latest_id.read().await.clone() {
-                            if st.clips.read().await.contains_key(&cid) {
+                            if let Some(clip) = st.get_clip(&cid).await {
+                                let with_fx = clip.has_food
+                                    && st.cfg.dinner_bell_media_id.trim().is_empty();
                                 let st_bg = st.clone();
                                 tokio::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(100)).await;
                                     let targets = if active_sats.is_empty() { &all_sats } else { &active_sats };
-                                    let url = format!(
-                                        "{}/clip/{}.wav?token={}",
-                                        st_bg.cfg.ha_lan_url.trim_end_matches('/'),
-                                        cid,
-                                        st_bg.cfg.api_token
-                                    );
+                                    let url = st_bg.build_clip_url(&cid, with_fx);
                                     play_announce(&st_bg, targets, &url).await;
                                 });
                             }
@@ -402,58 +246,29 @@ async fn serve_wav(
     Query(q): Query<TokenQuery>,
     State(st): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    if q.token.as_deref() != Some(st.cfg.api_token.as_str()) {
+    if st.cfg.api_token.is_empty() || q.token.as_deref() != Some(st.cfg.api_token.as_str()) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let raw_id = clip_file.trim_end_matches(".wav");
-    let cid = if raw_id == "latest" {
-        let Some(latest) = st.latest_id.read().await.clone() else {
-            return (StatusCode::NOT_FOUND, "Expired").into_response();
-        };
-        latest
+    let (raw_id, with_fx) = if let Some(id) = clip_file.strip_suffix("_fx.wav") {
+        (id, true)
+    } else if let Some(id) = clip_file.strip_suffix(".wav") {
+        (id, false)
     } else {
-        raw_id.to_string()
-    };
-
-    let clips = st.clips.read().await;
-    let Some(clip) = clips.get(&cid) else {
         return (StatusCode::NOT_FOUND, "Expired").into_response();
     };
-    if clip.expires <= Instant::now() {
-        return (StatusCode::NOT_FOUND, "Expired").into_response();
-    }
-    ([(header::CONTENT_TYPE, "audio/wav")], clip.wav.clone()).into_response()
-}
 
-async fn resolve_lan_url(http: &reqwest::Client, sup_token: &str, configured: &str) -> String {
-    let trimmed = configured.trim().trim_end_matches('/');
-    if !trimmed.is_empty() {
-        return trimmed.to_string();
-    }
-    if let Ok(resp) = http
-        .get("http://supervisor/network/info")
-        .bearer_auth(sup_token)
-        .send()
-        .await
-    {
-        if let Ok(json) = resp.json::<Value>().await {
-            if let Some(ifaces) = json["data"]["interfaces"].as_array() {
-                for iface in ifaces {
-                    if iface["primary"].as_bool() == Some(true) {
-                        if let Some(addrs) = iface["ipv4"]["address"].as_array() {
-                            if let Some(cidr) = addrs.first().and_then(|v| v.as_str()) {
-                                let ip = cidr.split('/').next().unwrap_or("");
-                                if !ip.is_empty() {
-                                    return format!("http://{}:8080", ip);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    "http://homeassistant.local:8080".to_string()
+    let Some(clip) = st.get_clip(raw_id).await else {
+        return (StatusCode::NOT_FOUND, "Expired").into_response();
+    };
+    let wav = audio::render_wav(
+        &clip.pcm,
+        clip.rate,
+        clip.width,
+        clip.channels,
+        with_fx,
+        &st.cfg,
+    );
+    ([(header::CONTENT_TYPE, "audio/wav")], wav).into_response()
 }
 
 #[tokio::main]
@@ -469,6 +284,7 @@ async fn main() {
         cfg: cfg.clone(),
         sup_token, http,
         clips: RwLock::new(HashMap::new()),
+        latest_announce_id: RwLock::new(None),
         latest_id: RwLock::new(None),
         announce_re: Regex::new(r"(?i)^\s*(tell everyone|announce)\b[,:\s]*").unwrap(),
         repeat_re: Regex::new(r"(?i)^\s*(repeat|repeat that|what did they say|say that again)[.!?]*\s*$").unwrap(),
@@ -482,11 +298,24 @@ async fn main() {
             let now = Instant::now();
             let mut clips = st_clean.clips.write().await;
             clips.retain(|_, c| c.expires > now);
-            let mut latest = st_clean.latest_id.write().await;
-            if let Some(id) = latest.as_ref() {
-                if !clips.contains_key(id) {
-                    *latest = None;
-                }
+            let latest_expired = st_clean
+                .latest_id
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|id| !clips.contains_key(id));
+            let latest_announce_expired = st_clean
+                .latest_announce_id
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|id| !clips.contains_key(id));
+            drop(clips);
+            if latest_expired {
+                *st_clean.latest_id.write().await = None;
+            }
+            if latest_announce_expired {
+                *st_clean.latest_announce_id.write().await = None;
             }
         }
     });

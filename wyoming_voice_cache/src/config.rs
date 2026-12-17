@@ -75,6 +75,7 @@ pub struct Config {
     pub backends: Vec<Backend>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub id: String,
@@ -90,6 +91,7 @@ pub struct Clip {
     pub expires: Instant,
 }
 
+#[allow(dead_code)]
 impl Clip {
     pub fn duration_ms(&self) -> u64 {
         let bytes_per_sec = self.rate as u64 * self.width as u64 * self.channels as u64;
@@ -113,15 +115,15 @@ pub struct AppState {
     pub food_re: Regex,
 }
 
+fn clip_url(base: &str, id: &str, with_fx: bool, token: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let suffix = if with_fx { "_fx.wav" } else { ".wav" };
+    format!("{}/clip/{}{}?token={}", base, id, suffix, token)
+}
+
 impl AppState {
     pub fn build_clip_url(&self, id: &str, with_fx: bool) -> String {
-        let suffix = if with_fx { "_fx.wav" } else { ".wav" };
-        let base = self.cfg.ha_lan_url.trim_end_matches('/');
-        if self.cfg.api_token.is_empty() {
-            format!("{}/clip/{}{}", base, id, suffix)
-        } else {
-            format!("{}/clip/{}{}?token={}", base, id, suffix, self.cfg.api_token)
-        }
+        clip_url(&self.cfg.ha_lan_url, id, with_fx, &self.cfg.api_token)
     }
 
     pub async fn get_clip(&self, id: &str) -> Option<Arc<Clip>> {
@@ -147,6 +149,7 @@ impl AppState {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn get_latest_announce(&self) -> Option<Arc<Clip>> {
         let clips = self.clips.read().await;
         if let Some(ref aid) = *self.latest_announce_id.read().await {
@@ -193,4 +196,48 @@ pub async fn resolve_lan_url(http: &reqwest::Client, sup_token: &str, configured
         }
     }
     "http://homeassistant.local:8080".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_options_json_loads_with_triangle_defaults() {
+        let raw = r#"{
+            "ha_lan_url": "http://192.168.1.100:8080",
+            "dinner_bell_media_id": "",
+            "ttl_seconds": 300,
+            "min_trim_ms": 450,
+            "max_trim_ms": 1800,
+            "fallback_trim_ms": 1000,
+            "silence_rms_threshold": 450,
+            "api_token": "secret",
+            "backends": [
+                { "listen_port": 10301, "upstream_host": "core-whisper", "upstream_port": 10300 }
+            ]
+        }"#;
+        let cfg: Config = serde_json::from_str(raw).expect("minimal options should deserialize");
+        assert_eq!(cfg.triangle_base_freq, 2150.0);
+        assert_eq!(cfg.triangle_duration_ms, 1500);
+        assert_eq!(cfg.triangle_volume, 50);
+        assert_eq!(cfg.backends.len(), 1);
+        assert_eq!(cfg.api_token, "secret");
+    }
+
+    #[test]
+    fn clip_url_always_includes_token_and_fx_suffix() {
+        assert_eq!(
+            clip_url("http://home.local:8080/", "abc", false, "tok"),
+            "http://home.local:8080/clip/abc.wav?token=tok"
+        );
+        assert_eq!(
+            clip_url("http://home.local:8080", "abc", true, "tok"),
+            "http://home.local:8080/clip/abc_fx.wav?token=tok"
+        );
+        assert_eq!(
+            clip_url("http://home.local:8080", "abc", false, ""),
+            "http://home.local:8080/clip/abc.wav?token="
+        );
+    }
 }
