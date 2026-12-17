@@ -1,5 +1,5 @@
 ARG BUILD_FROM=alpine:3.20
-FROM rust:1.83-alpine AS builder
+FROM rust:alpine AS builder
 RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY Cargo.toml .
