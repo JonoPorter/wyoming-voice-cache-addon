@@ -1,6 +1,6 @@
 name: "Wyoming Voice Cache & Announcer"
 description: "Multi-STT RAM-only proxy for raw voice announcements and room-targeted repeat"
-version: "1.0.1"
+version: "1.0.3"
 slug: "wyoming_voice_cache"
 image: "ghcr.io/jonoporter/{arch}-wyoming-voice-cache"
 init: false
@@ -12,7 +12,7 @@ ports:
   8080/tcp: 8080
 options:
   ha_lan_url: "http://192.168.1.100:8080"
-  dinner_bell_media_id: "/local/dinner_bell.mp3"
+  dinner_bell_media_id: ""
   ttl_seconds: 300
   min_trim_ms: 450
   max_trim_ms: 1800

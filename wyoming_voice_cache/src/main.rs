@@ -105,14 +105,76 @@ fn detect_smart_offset(pcm: &[u8], rate: u32, width: u16, channels: u16, cfg: &C
     pcm.len().min(cfg.fallback_trim_ms * bytes_per_ms)
 }
 
-fn build_wav(pcm: &[u8], rate: u32, width: u16, channels: u16, cfg: &Config) -> Vec<u8> {
+fn generate_dinner_bell_pcm(rate: u32, width: u16, channels: u16) -> Vec<u8> {
+    if width != 2 {
+        return Vec::new();
+    }
+    // Classic 3-strike steel chuckwagon dinner triangle (two quick taps + lingering ring)
+    let strikes: &[(f64, f64, f64)] = &[
+        (0.00, 0.25, 0.70), // Strike 1
+        (0.18, 0.25, 0.75), // Strike 2
+        (0.36, 1.15, 1.00), // Strike 3 (rings out)
+    ];
+    let base_freq = 2150.0f64;
+    // Inharmonic steel bar partials (ratio, amplitude, decay_rate)
+    let partials: &[(f64, f64, f64)] = &[
+        (1.000, 0.55, 3.2),
+        (2.756, 0.35, 5.5),
+        (5.404, 0.20, 9.0),
+        (8.933, 0.10, 14.0),
+    ];
+    let total_sec = 1.50;
+    let total_samples = (rate as f64 * total_sec) as usize;
+    let mut out = Vec::with_capacity(total_samples * 2 * channels as usize);
+
+    for i in 0..total_samples {
+        let t = i as f64 / rate as f64;
+        let mut mix = 0.0f64;
+        let shimmer = 0.88 + 0.12 * (2.0 * std::f64::consts::PI * 16.0 * t).sin();
+
+        for &(start, dur, gain) in strikes {
+            if t >= start && t <= start + dur {
+                let dt = t - start;
+                let attack = (dt / 0.0015).min(1.0);
+                let release = if dt > dur - 0.03 {
+                    ((dur - dt) / 0.03).max(0.0)
+                } else {
+                    1.0
+                };
+                let mut strike_sum = 0.0f64;
+                for &(ratio, amp, decay) in partials {
+                    let freq = base_freq * ratio;
+                    if freq < (rate as f64 * 0.45) {
+                        strike_sum += amp
+                            * (-dt * decay).exp()
+                            * (2.0 * std::f64::consts::PI * freq * dt).sin();
+                    }
+                }
+                mix += gain * attack * release * strike_sum;
+            }
+        }
+        let sample = ((mix * shimmer).clamp(-1.0, 1.0) * 14500.0) as i16;
+        let bytes = sample.to_le_bytes();
+        for _ in 0..channels {
+            out.extend_from_slice(&bytes);
+        }
+    }
+    out
+}
+
+fn build_wav(pcm: &[u8], rate: u32, width: u16, channels: u16, cfg: &Config, prepend_bell: bool) -> Vec<u8> {
     let offset = detect_smart_offset(pcm, rate, width, channels, cfg);
-    let data = &pcm[offset..];
-    let data_len = data.len() as u32;
+    let voice_data = &pcm[offset..];
+    let bell_pcm = if prepend_bell {
+        generate_dinner_bell_pcm(rate, width, channels)
+    } else {
+        Vec::new()
+    };
+    let data_len = (bell_pcm.len() + voice_data.len()) as u32;
     let byte_rate = rate * width as u32 * channels as u32;
     let block_align = width * channels;
 
-    let mut wav = Vec::with_capacity(44 + data.len());
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
     wav.extend_from_slice(b"RIFF");
     wav.extend_from_slice(&(36 + data_len).to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
@@ -125,7 +187,8 @@ fn build_wav(pcm: &[u8], rate: u32, width: u16, channels: u16, cfg: &Config) -> 
     wav.extend_from_slice(&(width * 8).to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_len.to_le_bytes());
-    wav.extend_from_slice(data);
+    wav.extend_from_slice(&bell_pcm);
+    wav.extend_from_slice(voice_data);
     wav
 }
 
@@ -266,7 +329,9 @@ async fn handle_conn(mut ha_stream: TcpStream, backend: Backend, st: Arc<AppStat
                         let audio = pcm.read().await;
                         if !audio.is_empty() {
                             let (rate, width, channels) = *fmt.read().await;
-                            let wav = build_wav(&audio, rate, width, channels, &st.cfg);
+                            let has_food = st.food_re.is_match(&text);
+                            let use_builtin_bell = has_food && st.cfg.dinner_bell_media_id.trim().is_empty();
+                            let wav = build_wav(&audio, rate, width, channels, &st.cfg, use_builtin_bell);
                             let cid = Uuid::new_v4().simple().to_string();
                             st.clips.write().await.insert(
                                 cid.clone(),
@@ -276,12 +341,11 @@ async fn handle_conn(mut ha_stream: TcpStream, backend: Backend, st: Arc<AppStat
                                 },
                             );
                             *st.latest_id.write().await = Some(cid.clone());
-                            let has_food = st.food_re.is_match(&text);
                             let st_bg = st.clone();
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 let (all_sats, _) = get_satellites(&st_bg).await;
-                                if has_food && !st_bg.cfg.dinner_bell_media_id.is_empty() {
+                                if has_food && !st_bg.cfg.dinner_bell_media_id.trim().is_empty() {
                                     play_announce(&st_bg, &all_sats, &st_bg.cfg.dinner_bell_media_id).await;
                                     tokio::time::sleep(Duration::from_secs(2)).await;
                                 }
