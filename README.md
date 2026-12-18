@@ -1,5 +1,11 @@
 # Wyoming Voice Cache Add-on Repository
 
+> **Archived. This add-on is replaced by [Z-Voice Tell Everyone](https://github.com/z-voice/tell-everyone)**,
+> a pure Home Assistant integration (no add-on, no ports, no token) with the same
+> "tell everyone" announcements in your own voice and "repeat", plus Alexa-style phrases
+> and better trimming of the wake phrase. Install it from **Settings → Marketplace**.
+> This repository is kept read-only for reference; it receives no further updates.
+
 A Home Assistant add-on repository with one add-on:
 
 ## Wyoming Voice Cache & Announcer
