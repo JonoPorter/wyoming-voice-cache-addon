@@ -339,7 +339,11 @@ async fn main() {
     let cfg_str = fs::read_to_string("/data/options.json").expect("options.json missing");
     let mut cfg: Config = serde_json::from_str(&cfg_str).expect("invalid options.json");
     let sup_token = env::var("SUPERVISOR_TOKEN").unwrap_or_default();
-    let http = reqwest::Client::new();
+    // The Supervisor proxy forwards X-Speech-Content only with this exact capitalisation.
+    let http = reqwest::Client::builder()
+        .http1_title_case_headers()
+        .build()
+        .expect("http client");
     ensure_api_token(
         &http,
         &sup_token,
